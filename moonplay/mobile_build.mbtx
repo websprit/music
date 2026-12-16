@@ -1,0 +1,343 @@
+----
+import {
+  "moonbitlang/core/env",
+  "moonbitlang/async",
+  "moonbitlang/async/fs",
+  "moonbitlang/async/shell",
+}
+----
+
+///|
+/// Use async's own portable WebSocket handshake digest. Its native default
+/// loads desktop OpenSSL even for unencrypted WS. Keep the installed
+/// dependency untouched and patch only this temporary workspace.
+async fn generate_c(stage : String) -> String {
+  let dep = ".mooncakes/moonbitlang/async"
+  let base = stage + "/app"
+  let lib = stage + "/async"
+  @fs.mkdir(base, recursive=true, allow_exist=true)
+  @fs.mkdir(lib, recursive=true, allow_exist=true)
+  @shell.Cmd("cp", ["-R", "moon.mod", "core", "server", base]).run()
+  @shell.Cmd("cp", [
+    "-R",
+    dep + "/moon.mod",
+    dep + "/src",
+    dep + "/LICENSE",
+    lib,
+  ]).run()
+  @fs.write_file(stage + "/moon.work", "members = [\"app\", \"async\"]\n")
+  let tls = lib + "/src/tls/"
+  let portable = @fs.read_file(tls + "crypto_util.wasm.mbt").text()
+  let marker = "fn sha1_rotate_left("
+  guard portable.after(marker) is Some(tail) &&
+    tail.contains("pub fn sha1(input : Bytes)") &&
+    portable.before("#unsafe_skip_stub_check") is Some(license) else {
+    fail("async changed, check portable WebSocket digest")
+  }
+  let random =
+    #|#borrow(buf)
+    #|extern "C" fn app_random(buf : FixedArray[Byte]) -> Int32 = "moonbit_rt_get_random"
+    #|
+    #|///|
+    #|#internal(internal, "for internal use only")
+    #|pub fn rand_bytes(num : Int32) -> Bytes raise {
+    #|  let result = FixedArray::make(num, b'\x00')
+    #|  guard app_random(result) == 0 else { fail("platform random failed") }
+    #|  result.unsafe_reinterpret_as_bytes()
+    #|}
+    #|
+    #|///|
+    #|
+  @fs.write_file(
+    tls + "crypto_util.mbt",
+    license.to_owned() + random + marker + tail.to_owned(),
+  )
+  @shell.Cmd(
+    "moon",
+    ["build", "--target", "native", "--release", "app/server/embed"],
+    cwd=stage,
+  ).run()
+  let path = stage + "/_build/native/release/build/"
+  for dir in ["app/server/embed/", "server/embed/", "moonplay/server/embed/"] {
+    let file = path + dir + "embed.c"
+    if @fs.can_read(file) {
+      return file
+    }
+  }
+  fail("cannot locate generated C in " + path)
+}
+
+///|
+/// Build an AAR with the same Java class and JNI registration names as
+/// the example. Keep test entry points out of the application library.
+async fn package_android(stage : String) -> Unit {
+  guard @env.get_env_var("JAVA_HOME") is Some(jdk) else {
+    fail("set JAVA_HOME to a JDK with javac and jar")
+  }
+  let source = "server/embed/platform/android/"
+  let classes = stage + "/classes"
+  let tree = stage + "/aar"
+  let abi = tree + "/jni/arm64-v8a"
+  @fs.mkdir(abi, recursive=true)
+  @shell.Cmd(jdk + "/bin/javac", [
+    "-encoding",
+    "UTF-8",
+    "--release",
+    "11",
+    "-Xlint:all",
+    "-Werror",
+    "-d",
+    classes,
+    source + "MoonplaySender.java",
+  ]).run()
+  @shell.Cmd(jdk + "/bin/jar", [
+    "--create",
+    "--file",
+    tree + "/classes.jar",
+    "-C",
+    classes,
+    ".",
+  ]).run()
+  @fs.write_file(
+    tree + "/AndroidManifest.xml",
+    @fs.read_file(source + "AndroidManifest.xml"),
+  )
+  @fs.write_file(
+    tree + "/proguard.txt",
+    @fs.read_file(source + "consumer-rules.pro"),
+  )
+  @fs.write_file(tree + "/R.txt", "")
+  @shell.Cmd("cp", ["_build/mobile/android/libmoonplay.so", abi]).run()
+  let output = "_build/mobile/moonplay-server.aar"
+  @shell.Cmd(jdk + "/bin/jar", [
+    "--create", "--no-manifest", "--file", output, "-C", tree, ".",
+  ]).run()
+  println("Packaged " + output)
+}
+
+///|
+/// Native C emitted for a Unix host uses the same MoonBit branches for
+/// these platform targets. Compile all C stubs and the runtime for the actual
+/// destination. This source list is pinned to moonbitlang/async 0.22.11.
+async fn main {
+  let args = @env.args()
+  guard args.length() == 2 &&
+    args[1] is ("macos" | "ios" | "ios-sim" | "android" | "aar" | "xcframework") else {
+    fail(
+      "usage: moon run --target native mobile_build.mbtx -- macos|ios|ios-sim|android|aar|xcframework",
+    )
+  }
+  let target = args[1]
+  let stage = @fs.tmpdir(prefix="moonplay-cross")
+  defer @fs.rmdir(stage, recursive=true)
+  if target == "aar" {
+    package_android(stage)
+    return
+  }
+  if target == "xcframework" {
+    let name = "MoonplayServer.xcframework"
+    let output = "_build/mobile/" + name
+    let cmd = ["-create-xcframework"]
+    for platform in ["macos", "ios", "ios-sim"] {
+      let base = "_build/mobile/" + platform
+      let lib = base + "/libmoonplay_server.a"
+      guard @fs.can_read(lib) else { fail("build " + platform + " first") }
+      cmd.append(["-library", lib, "-headers", base + "/include"])
+    }
+    cmd.append(["-output", stage + "/" + name])
+    @shell.Cmd("xcodebuild", cmd).run()
+    if @fs.exists(output) {
+      @fs.rmdir(output, recursive=true)
+    }
+    @shell.Cmd("cp", ["-R", stage + "/" + name, output]).run()
+    println("Packaged " + output)
+    return
+  }
+  let apple = target != "android"
+  let ios = apple && target != "macos"
+  let dir = "_build/mobile/" + target
+  let headers = "server/embed/include"
+  @fs.mkdir(dir + "/include", recursive=true, allow_exist=true)
+  let home = @env.get_env_var("MOON_HOME").unwrap_or(
+    @env.get_env_var("HOME").unwrap() + "/.moon",
+  )
+  let runtime = home + "/lib/runtime/"
+  @shell.Cmd("moon", [
+    "build", "--target", "native", "--release", "--deny-warn", "server/embed",
+  ]).run()
+  let flags : Array[String] = []
+  let swift_flags : Array[String] = []
+  let (cc, ar) = if apple {
+    let (sdk, arch) = match target {
+      "macos" => ("macosx", "arm64-apple-macosx13.0")
+      "ios" => ("iphoneos", "arm64-apple-ios16.0")
+      _ => ("iphonesimulator", "arm64-apple-ios16.0-simulator")
+    }
+    let path = @shell.Cmd("xcrun", ["--sdk", sdk, "--show-sdk-path"]).output()
+    path.check()
+    let sysroot = path.stdout().trim().to_owned()
+    flags.append(["--sdk", sdk, "clang", "-target", arch, "-isysroot", sysroot])
+    swift_flags.append([
+      "--sdk", sdk, "swiftc", "-target", arch, "-sdk", sysroot,
+    ])
+    ("xcrun", "xcrun")
+  } else {
+    guard @env.get_env_var("ANDROID_NDK_HOME") is Some(ndk) else {
+      fail("set ANDROID_NDK_HOME to the installed Android NDK directory")
+    }
+    let prefix = ndk + "/toolchains/llvm/prebuilt/"
+    let host = if @fs.exists(prefix + "darwin-x86_64") {
+      "darwin-x86_64"
+    } else {
+      "linux-x86_64"
+    }
+    let bin = prefix + host + "/bin/"
+    (bin + "aarch64-linux-android28-clang", bin + "llvm-ar")
+  }
+  let generated = generate_c(stage)
+  let sources = [
+    generated, "server/embed/bridge.c", "core/opus/opus.c", "core/transport/clock.c",
+  ]
+  let event = if apple { "kqueue" } else { "epoll" }
+  let watch = if apple { "watch_kqueue" } else { "watch_inotify" }
+  let stub = ".mooncakes/moonbitlang/async/src/"
+  for
+    name in [
+      "internal/c_buffer/stub",
+      "types/stub",
+      "internal/env_util/stub",
+      "internal/os_string/stub",
+      "os_error/stub",
+      "internal/fd_util/stub",
+      "internal/event_loop/" + event,
+      "internal/event_loop/thread_pool",
+      "internal/event_loop/io_unix",
+      "internal/event_loop/process",
+      "internal/event_loop/stdio",
+      "internal/event_loop/fs",
+      "internal/event_loop/event_bus",
+      "fs/stub",
+      "fs/dir",
+      "fs/" + watch,
+      "socket/socket",
+      "tls/openssl",
+    ] {
+    sources.push(stub + name + ".c")
+  }
+  for
+    name in [
+      "runtime", "backtrace", "env", "signal", "c_buffer", "dir", event, "event_bus",
+      "fd_util", "fs", "io_unix", "openssl", "process", "socket", "stdio", "sync_io",
+      "thread_pool", "tty", "utf", watch,
+    ] {
+    if ios && name == "thread_pool" {
+      // This runtime already includes an ENOSYS branch for platforms without
+      // posix_spawn. Select it in a private build copy, never in MOON_HOME.
+      let pool = @fs.read_file(runtime + "thread_pool.c").text()
+      let branch = "#if defined(__ANDROID__) && __ANDROID_API__ < 28"
+      guard pool.split(branch).count() == 2 &&
+        pool.contains("*err_out = ENOSYS;") else {
+        fail("MoonBit thread pool changed, recheck the iOS process guard")
+      }
+      let path = stage + "/thread_pool_ios.c"
+      @fs.write_file(
+        path,
+        pool.replace(
+          old=branch,
+          new="#if 1 /* iOS has no child process support */",
+        ),
+      )
+      sources.push(path)
+    } else {
+      sources.push(runtime + name + ".c")
+    }
+  }
+  let jobs : Array[async () -> String] = []
+  for i, source in sources {
+    jobs.push(() => {
+      let obj = stage + "/part-\{i}.o"
+      let cmd = flags.copy()
+      cmd.append([
+        "-O1",
+        "-fPIC",
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-fwrapv",
+        "-ffp-contract=off",
+        "-fno-strict-aliasing",
+        "-I" + home + "/include",
+      ])
+      if ios {
+        cmd.push("-Iserver/embed/platform/ios")
+      }
+      cmd.append(["-c", source, "-o", obj])
+      @shell.Cmd(cc, cmd).run()
+      obj
+    })
+  }
+  let objects = @async.all(jobs, max_concurrent=6)
+  let archive = dir + "/libmoonplay_server.a"
+  let temp = dir + "/new.a"
+  @fs.remove(temp, allow_missing=true)
+  let pack = if apple {
+    ["libtool", "-static", "-no_warning_for_no_symbols", "-o", temp]
+  } else {
+    ["rcs", temp]
+  }
+  pack.append(objects)
+  @shell.Cmd(ar, pack).run()
+  let link = flags.copy()
+  link.append(["-I" + headers, "server/embed/examples/host.c", temp])
+  if apple {
+    link.push("-Wl,-dead_strip")
+  } else {
+    link.append([
+      "-Wl,--gc-sections", "-lm", "-ldl", "-Wl,-z,max-page-size=16384",
+    ])
+  }
+  link.append(["-o", dir + "/host"])
+  @shell.Cmd(cc, link).run()
+  @fs.rename(temp, archive, replace=true)
+  for name in ["moonplay_server.h", "module.modulemap"] {
+    @fs.write_file(
+      dir + "/include/" + name,
+      @fs.read_file(headers + "/" + name),
+    )
+  }
+  if apple {
+    let swift = "server/embed/examples/apple/"
+    let cmd = swift_flags
+    cmd.append([
+      "-swift-version",
+      "6",
+      "-warnings-as-errors",
+      "-I" + dir + "/include",
+      "server/embed/platform/apple/MoonplaySender.swift",
+      swift + "main.swift",
+      archive,
+      "-o",
+      dir + "/host-swift",
+    ])
+    @shell.Cmd("xcrun", cmd).run()
+  } else {
+    @shell.Cmd(cc, [
+      "-O2",
+      "-std=c11",
+      "-Wall",
+      "-Wextra",
+      "-Werror",
+      "-shared",
+      "-fPIC",
+      "-fvisibility=hidden",
+      "-I" + headers,
+      "server/embed/platform/android/sender_jni.c",
+      archive,
+      "-lm",
+      "-ldl",
+      "-Wl,-z,defs,-z,max-page-size=16384,--exclude-libs,ALL,--gc-sections",
+      "-o",
+      dir + "/libmoonplay.so",
+    ]).run()
+  }
+  println("Linked " + archive + " and " + dir + "/host")
+}

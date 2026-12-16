@@ -1,0 +1,305 @@
+----
+import {
+  "moonbitlang/core/json",
+  "moonbitlang/core/encoding/base64",
+  "moonbitlang/core/env",
+  "moonbitlang/core/string",
+  "moonbitlang/async",
+  "moonbitlang/async/fs",
+  "moonbitlang/async/http",
+  "moonbitlang/async/process",
+  "moonbitlang/async/shell",
+  "moonbitlang/async/socket",
+}
+----
+
+///|
+/// This optional check runs the original projects' existing binaries. Keep
+/// Reference logs and state in a temporary directory, with no physical sink.
+async fn free_port() -> Int32 {
+  let sock = @socket.TcpServer(@socket.Addr::parse("127.0.0.1:0"))
+  defer sock.close()
+  sock.addr.port()
+}
+
+///|
+async fn snapshot(base : String, token : String) -> Json {
+  let (res, body) = @http.get(base + "/api/v1/snapshot", headers={
+    "Authorization": "Bearer " + token,
+  })
+  guard res.code == 200 else { fail("snapshot failed with HTTP \{res.code}") }
+  body.json()
+}
+
+///|
+async fn ready(
+  server : @process.Process,
+  base : String,
+  token : String,
+) -> Unit {
+  for _ in 0..<100 {
+    if server.try_wait() is Some(status) {
+      fail("server exited with code \{status}")
+    }
+    let data = Some(snapshot(base, token)) catch {
+      err => {
+        if @async.is_being_cancelled() {
+          raise err
+        }
+        None
+      }
+    }
+    if data is Some({ "speakers": _, .. }) {
+      return
+    }
+    @async.sleep(50)
+  }
+  fail("timeout waiting for server")
+}
+
+///|
+async fn cpp_test(
+  server_bin : String,
+  cpp : String,
+  work : String,
+  token : String,
+) -> Unit {
+  let port = free_port()
+  let base = "http://127.0.0.1:\{port}"
+  @async.with_task_group() <| group => {
+    let server = @process.spawn(
+      group,
+      server_bin,
+      [port.to_string(), "0"],
+      cwd=work,
+      no_wait=true,
+      inherit_env=false,
+      extra_env={
+        "MOONPLAY_BIND_IP": "127.0.0.1",
+        "MOONPLAY_STATE_FILE": work + "/moonplay-rooms.json",
+        "MOONPLAY_CONTROL_TOKEN": token,
+        "MOONPLAY_DEVICE_TOKEN": token,
+      },
+    )
+    ready(server, base, token)
+    let tasks = []
+    for codec in ["pcm", "flac", "opus"] {
+      let id = "cpp-" + codec
+      let file = work + "/" + id + ".json"
+      let args = [
+        "--url",
+        "ws://127.0.0.1:\{port}/moonplay",
+        "--codec",
+        codec,
+        "--client-id",
+        id,
+        "--listen-port",
+        "0",
+        "--sink",
+        "virtual",
+        "--duration-sec",
+        "5",
+        "--stats-json",
+        file,
+        "--log-level",
+        "error",
+        "--software-volume",
+      ]
+      if codec == "pcm" {
+        args.push("--no-udp-sync")
+      }
+      args.append(["--token", token])
+      let process = @process.spawn(
+        group,
+        cpp,
+        args,
+        cwd=work,
+        stderr=@process.redirect_to_file(file + ".log"),
+        stdout=@process.redirect_to_file(file + ".out"),
+      )
+      tasks.push((id, codec, file, process))
+    }
+    let mut count = 0
+    while count < 3 {
+      @async.sleep(50)
+      guard snapshot(base, token) is { "speakers": Object(speakers), .. } else {
+        fail("missing speakers")
+      }
+      count = 0
+      for (id, codec, _, p) in tasks {
+        if p.try_wait() is Some(_) {
+          fail("\{id} failed to connect")
+        }
+        if speakers.get(id)
+          is Some({ "format": { "codec": String(actual), .. }, .. }) {
+          assert_eq(actual, codec)
+          count += 1
+        }
+      }
+    }
+    let (resp, _) = @http.post(
+      base + "/api/v1/speakers/cpp-flac/control",
+      "{\"command\":\"volume\",\"volume\":42}",
+      headers={
+        "Authorization": "Bearer " + token,
+        "Content-Type": "application/json",
+      },
+    )
+    assert_eq(resp.code, 200)
+    for (id, codec, file, p) in tasks {
+      assert_eq(p.wait(), 0)
+      let stats = @fs.read_file(file).json()
+      guard stats
+        is {
+          "played_frames": Number(frames, ..),
+          "underruns": 0,
+          "stream_starts": 1,
+          "udp_measurements": Number(probes, ..),
+          "bursts": Array(bursts),
+          ..
+        } else {
+        fail("\{id} invalid playback statistics \{stats.stringify()}")
+      }
+      assert_true(frames > 150000.0 && !bursts.is_empty())
+      assert_true(if codec == "pcm" { probes == 0.0 } else { probes > 0.0 })
+      if codec == "flac" {
+        assert_true(stats is { "final_volume": 42, .. })
+      }
+      println(
+        "moonplay -> C++ \{codec} frames=\{frames.to_int()} underruns=0 udp=\{probes.to_int()}",
+      )
+    }
+  }
+}
+
+///|
+async fn rust_test(
+  rust : String,
+  speaker : String,
+  work : String,
+  token : String,
+) -> Unit {
+  let port = free_port()
+  let base = "http://127.0.0.1:\{port}"
+  @async.with_task_group() <| group => {
+    let proc = @process.spawn(
+      group,
+      rust,
+      [
+        "-bind-ip",
+        "127.0.0.1",
+        "-port",
+        port.to_string(),
+        "-device-token",
+        token,
+        "-control-token",
+        token,
+        "-udp-sync",
+        "-no-mdns",
+        "-daemon",
+        "-test-sample-rate",
+        "48000",
+        "-test-channels",
+        "2",
+      ],
+      cwd=work,
+      no_wait=true,
+      stdout=@process.redirect_to_file(work + "/sender.log"),
+      stderr=@process.redirect_to_file(work + "/sender.err"),
+      inherit_env=false,
+      extra_env={
+        "HOME": work,
+        "PATH": @env.get_env_var("PATH").unwrap_or("/usr/bin:/bin"),
+      },
+    )
+    ready(proc, base, token)
+    let checks = []
+    for codec in ["16", "24", "flac16", "flac24", "opus"] {
+      checks.push(
+        group.spawn(() => {
+          let path = work + "/received-" + codec + ".pcm"
+          let out = @shell.Cmd(
+            speaker,
+            ["127.0.0.1", port.to_string(), "100", path, codec, "moon-" + codec],
+            cwd=work,
+            env={
+              "MOONPLAY_DEVICE_TOKEN": token,
+              "MOONPLAY_WS_PATH": @env.get_env_var("MOONPLAY_REFERENCE_PATH").unwrap_or(
+                "/moonplay",
+              ),
+              "MOONPLAY_RETRIES": "0",
+              "MOONPLAY_AUDIO_LATENCY_US": "0",
+            },
+          ).output(timeout_ms=15000)
+          out.check()
+          let report = out.stdout()
+          guard report.contains("chunks=100 frames=96000") &&
+            report.contains("dropped=0") &&
+            !report.contains("udp_samples=0") &&
+            !report.contains("ws_samples=0") else {
+            fail("Rust -> moonplay \{codec} \{report}")
+          }
+          let size = if codec.has_suffix("24") { 576000 } else { 384000 }
+          let pcm = @fs.read_file(path).binary()
+          assert_eq(pcm.length(), size)
+          assert_false(pcm == Bytes::make(size, 0))
+          guard report.after("first_pts_us=") is Some(rest) &&
+            rest.before(" ") is Some(number) else {
+            fail("missing first PTS")
+          }
+          println("Rust -> moonplay \{codec} frames=96000 dropped=0")
+          (codec, @string.parse_int64(number), pcm)
+        }),
+      )
+    }
+    let received : Map[String, (Int64, Bytes)] = Map([])
+    for job in checks {
+      let (codec, start, pcm) = job.wait()
+      received[codec] = (start, pcm)
+    }
+    // Comparing by PTS also covers streams that join after playback starts.
+    for depth in ["16", "24"] {
+      let (raw_pts, raw) = received.get(depth).unwrap()
+      let (flac_pts, flac) = received.get("flac" + depth).unwrap()
+      let delta = flac_pts - raw_pts
+      assert_eq(delta % 20000L, 0L)
+      let count = (delta.abs() / 20000L).to_int()
+      guard count < 100 else { fail("no overlapping playback interval") }
+      let skip = raw.length() / 100 * count
+      let size = raw.length() - skip
+      let left = if delta > 0L { skip } else { 0 }
+      let right = if delta < 0L { skip } else { 0 }
+      guard raw[left:left + size] == flac[right:right + size] else {
+        fail("PCM and FLAC disagree at \{depth} bits")
+      }
+      println(
+        "Rust -> moonplay FLAC\{depth} lossless overlap=\{100 - count} packets",
+      )
+    }
+  }
+}
+
+///|
+async fn main {
+  let root = @fs.realpath(".")
+  guard @env.get_env_var("MOONPLAY_REFERENCE_CPP") is Some(receiver) &&
+    @env.get_env_var("MOONPLAY_REFERENCE_RUST") is Some(sender) else {
+    fail(
+      "set MOONPLAY_REFERENCE_CPP and MOONPLAY_REFERENCE_RUST to the two reference executables",
+    )
+  }
+  let cpp = @fs.realpath(receiver)
+  let rust = @fs.realpath(sender)
+  guard @fs.can_execute(cpp) && @fs.can_execute(rust) else {
+    fail("reference executables are not runnable")
+  }
+  @shell.Cmd("moon", ["build", "--target", "native", "--release", "--deny-warn"]).run()
+  let work = @fs.tmpdir(prefix="moonplay-interop")
+  defer @fs.rmdir(work, recursive=true)
+  let token = @base64.encode(@env.rand(24).unwrap(), url_safe=true)
+  let dist = root + "/_build/native/release/build/"
+  @async.with_timeout(40000, () => {
+    cpp_test(dist + "server/cmd/cmd.exe", cpp, work, token)
+    rust_test(rust, dist + "speaker/cmd/cmd.exe", work, token)
+  })
+}

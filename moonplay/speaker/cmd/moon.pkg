@@ -1,0 +1,15 @@
+import {
+  "moonplay/core",
+  "moonplay/core/discovery",
+  "moonplay/speaker",
+  "moonplay/speaker/alsa",
+  "moonbitlang/async",
+  "moonbitlang/async/fs",
+  "moonbitlang/async/process",
+  "moonbitlang/core/env",
+  "moonbitlang/core/string",
+}
+
+supported_targets = "native"
+
+pkgtype(kind: "executable")

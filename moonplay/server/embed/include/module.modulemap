@@ -1,0 +1,4 @@
+module MoonplayServer {
+    header "moonplay_server.h"
+    export *
+}

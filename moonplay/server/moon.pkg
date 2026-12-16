@@ -1,0 +1,29 @@
+import {
+  "moonplay/core",
+  "moonplay/core/discovery",
+  "moonplay/core/opus",
+  "moonplay/core/flac",
+  "moonplay/core/dsp",
+  "moonplay/core/transport",
+  "moonbitlang/async",
+  "moonbitlang/async/aqueue",
+  "moonbitlang/async/fs",
+  "moonbitlang/async/http",
+  "moonbitlang/async/io",
+  "moonbitlang/async/os_error",
+  "moonbitlang/async/socket",
+  "moonbitlang/async/websocket",
+  "moonbitlang/core/buffer",
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/encoding/percent",
+  "moonbitlang/core/json",
+  "moonbitlang/core/math",
+  "moonbitlang/core/queue",
+  "moonbitlang/core/string",
+}
+
+import {
+  "moonbitlang/async/shell",
+} for "wbtest"
+
+supported_targets = "native"

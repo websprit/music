@@ -1,0 +1,5 @@
+options(
+  "native-stub": [ "opus.c" ],
+)
+
+supported_targets = "native"

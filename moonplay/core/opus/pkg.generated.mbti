@@ -1,0 +1,24 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "moonplay/core/opus"
+
+// Values
+
+// Errors
+
+// Types and methods
+pub struct Decoder {
+  // private fields
+}
+pub fn Decoder::decode(Self, BytesView) -> Bytes raise
+pub fn Decoder::new() -> Self?
+
+pub struct Encoder {
+  delay_us : Int64
+  // private fields
+}
+pub fn Encoder::encode(Self, Bytes) -> Bytes raise
+pub fn Encoder::new(bitrate? : Int32) -> Self?
+
+// Type aliases
+
+// Traits

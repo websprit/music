@@ -1,0 +1,29 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "moonplay/core/discovery"
+
+import {
+  "moonbitlang/async/socket",
+  "moonbitlang/core/json",
+}
+
+// Values
+pub async fn browse(String, timeout_ms? : Int32) -> Array[Endpoint]
+
+pub async fn respond(@socket.Addr, String, bearer~ : Bool, server_id? : String, on_ready? : () -> Unit raise) -> Unit
+
+// Errors
+
+// Types and methods
+#derive(Eq, @json.ToJson)
+pub struct Endpoint {
+  name : String
+  server_id : String?
+  host : String
+  port : Int32
+  auth : String
+  path : String
+}
+
+// Type aliases
+
+// Traits

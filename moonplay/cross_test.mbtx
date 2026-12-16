@@ -1,0 +1,222 @@
+----
+import {
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+  "moonbitlang/async",
+  "moonbitlang/async/fs",
+  "moonbitlang/async/shell",
+}
+----
+
+///|
+/// The server has a private loopback network. Only the emulated speakers use its
+/// network namespace. Neither LAN ports nor an actual sound device are needed.
+async fn control(id : String, command : String) -> Json {
+  let args = [
+    "exec", id, "curl", "--fail", "--silent", "--show-error", "--max-time", "3",
+    "--retry", "3", "--retry-connrefused",
+  ]
+  let root = "http://127.0.0.1:18937/api/v1"
+  if command.is_empty() {
+    args.push(root + "/snapshot")
+  } else {
+    args.append([
+      "-H",
+      "Content-Type: application/json",
+      "-d",
+      "{\"command\":\"\{command}\"}",
+      root + "/groups/default/control",
+    ])
+  }
+  let output = @shell.Cmd("docker", args).output(timeout_ms=15000)
+  output.check()
+  @json.parse(output.stdout())
+}
+
+///|
+async fn speaker(
+  dir : String,
+  id : String,
+  codec : String,
+  chunks : Int32,
+) -> Unit {
+  let sysroot = "/opt/rk3308-sdk/arm-buildroot-linux-gnueabihf/sysroot"
+  let exe = if codec == "opus" {
+    "speaker-rk3308-opus"
+  } else {
+    "speaker-rk3308"
+  }
+  let output = @shell.Cmd("docker", [
+    "run",
+    "--rm",
+    "--pull",
+    "never",
+    "--read-only",
+    "--network",
+    "container:" + id,
+    "--platform",
+    "linux/amd64",
+    "-v",
+    dir + ":/out:ro",
+    "rk3308-buildroot-sdk:local",
+    "timeout",
+    "60",
+    "qemu-arm",
+    "-L",
+    sysroot,
+    "-E",
+    "ALSA_CONFIG_PATH=" + sysroot + "/usr/share/alsa/alsa.conf",
+    "/out/" + exe,
+    "127.0.0.1",
+    "18937",
+    chunks.to_string(),
+    "alsa:null",
+    codec,
+    "rk-" + codec,
+  ]).output(timeout_ms=65000)
+  output.check()
+  let report = output.stdout()
+  guard report.contains("chunks=\{chunks} frames=") &&
+    report.contains("dropped=0 retries=0") &&
+    report.contains("recoveries=0") &&
+    !report.contains("udp_samples=0") &&
+    !report.contains("ws_samples=0") else {
+    fail("\{codec} failed\n\{report}")
+  }
+  println("\{codec} \{report.trim()}")
+}
+
+///|
+async fn remove_container(id : String) -> Unit nocancel {
+  @async.protect_from_cancel(() => {
+    let result = @shell.Cmd("docker", ["rm", "--force", id]).output(
+      timeout_ms=15000,
+    )
+    result.check()
+  }) catch {
+    e =>
+      println(
+        "Docker cleanup failed for \{id} (\{e}). The server has a 120 s timeout.",
+      )
+  }
+}
+
+///|
+async fn main {
+  let args = @env.args()
+  guard args.length() == 2 && args[1] is ("arm64" | "amd64") else {
+    fail("usage: moon run --target native cross_test.mbtx -- arm64|amd64")
+  }
+  let arch = args[1]
+  let dir = @fs.realpath("_build/linux")
+  for exe in ["server-" + arch, "speaker-" + arch, "speaker-rk3308"] {
+    guard @fs.can_execute(dir + "/" + exe) else {
+      fail("Build " + exe + " first")
+    }
+  }
+  let codecs = ["16", "flac24"]
+  if @fs.can_execute(dir + "/speaker-rk3308-opus") {
+    codecs.push("opus")
+  } else {
+    println("Opus skipped. Build speaker-rk3308-opus to include it.")
+  }
+  let start = @shell.Cmd("docker", [
+    "run",
+    "--detach",
+    "--rm",
+    "--pull",
+    "never",
+    "--read-only",
+    "--network",
+    "none",
+    "--tmpfs",
+    "/state:rw,nosuid,nodev,noexec,size=4m",
+    "-e",
+    "MOONPLAY_STATE_FILE=/state/rooms.json",
+    "-e",
+    "MOONPLAY_MDNS_NAME=moonplay-test",
+    "-e",
+    "MOONPLAY_SERVER_ID=moonplay-test-1",
+    "--platform",
+    "linux/" + arch,
+    "-v",
+    dir + ":/out:ro",
+    @env.get_env_var("MOONPLAY_LINUX_IMAGE").unwrap_or(
+      "moonplay-linux-builder:" + arch,
+    ),
+    "timeout",
+    "120",
+    "/out/server-" + arch,
+    "18937",
+    "18938",
+  ]).output(timeout_ms=15000)
+  start.check()
+  let id = start.stdout().trim().to_owned()
+  guard id.length() == 64 && id.iter().all(c => c.is_ascii_hexdigit()) else {
+    fail("Docker did not return a container ID")
+  }
+  defer remove_container(id)
+  assert_true(control(id, "pause") is { "playback_state": "paused", .. })
+  // Use native multicast sockets for discovery. qemu-arm user mode can
+  // reject IP_MULTICAST_IF even though it implements unicast UDP.
+  let search = @shell.Cmd("docker", [
+    "exec",
+    id,
+    "timeout",
+    "10",
+    "/out/speaker-" + arch,
+    "--discover",
+    "127.0.0.1",
+  ]).output(timeout_ms=15000)
+  guard search.exit_code() == 0 else { fail(search.stderr()) }
+  let discovered = @json.parse(search.stdout())
+  guard discovered
+    is [
+      {
+        "name": "moonplay-test",
+        "server_id": "moonplay-test-1",
+        "host": "127.0.0.1",
+        "port": 18937,
+        "auth": "none",
+        "path": "/moonplay",
+        ..
+      },
+    ] else {
+    fail("expected one moonplay endpoint, got " + discovered.stringify())
+  }
+  println("\{arch} discovery " + discovered.stringify())
+  @async.with_task_group() <| group => {
+    for codec in codecs {
+      group.spawn_bg(() => speaker(dir, id, codec, 250))
+    }
+    @async.with_timeout(20000, () => {
+      for ;; {
+        let snapshot = control(id, "")
+        if snapshot is { "speakers": Object(devices), .. } &&
+          devices.length() == codecs.length() {
+          break
+        }
+        @async.sleep(150)
+      }
+    })
+    assert_true(control(id, "play") is { "playback_state": "playing", .. })
+    @async.sleep(1600)
+    assert_true(control(id, "pause") is { "playback_state": "paused", .. })
+    @async.sleep(200)
+    assert_true(control(id, "play") is { "playback_state": "playing", .. })
+  }
+  let saved = @shell.Cmd("docker", ["exec", id, "cat", "/state/rooms.json"]).output(
+    timeout_ms=10000,
+  )
+  saved.check()
+  assert_true(
+    @json.parse(saved.stdout())
+    is {
+      "format": "moonplay-rooms-v1",
+      "revision": "4",
+      "rooms": { "default": { "playback_state": "playing", .. }, .. },
+      ..
+    },
+  )
+  println("\{arch} -> armhf completed with pause, resume and saved revision 4")
+}

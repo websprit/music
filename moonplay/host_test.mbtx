@@ -1,0 +1,82 @@
+----
+import {
+  "moonbitlang/core/env",
+  "moonbitlang/core/string",
+  "moonbitlang/async",
+  "moonbitlang/async/fs",
+  "moonbitlang/async/process",
+  "moonbitlang/async/shell",
+}
+----
+
+///|
+/// Link a plain C client to the MoonBit archive. Use a temporary directory
+/// for both the optional state file and all received audio.
+async fn main {
+  let work = @fs.tmpdir(prefix="moonplay-host")
+  defer @fs.rmdir(work, recursive=true)
+  let exe = work + "/host"
+  let build = "_build/native/release/build/"
+  @shell.Cmd("moon", [
+    "build", "--target", "native", "--release", "--deny-warn", "server/embed", "speaker/cmd",
+  ]).run()
+  @shell.Cmd(@env.get_env_var("CC").unwrap_or("cc"), [
+    "-std=c11",
+    "-O2",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-Iserver/embed/include",
+    "server/embed/examples/host.c",
+    build + "server/embed/embed.a",
+    "-lm",
+    "-pthread",
+    "-ldl",
+    "-o",
+    exe,
+  ]).run()
+  @shell.Cmd(exe, [work + "/rooms.json"]).run(timeout_ms=15000)
+  @async.with_timeout(18000, () => {
+    @async.with_task_group() <| group => {
+      let (log, stdout) = @process.read_from_process()
+      defer log.close()
+      let host = @process.spawn(group, exe, ["--stream"], stdout~)
+      guard log.read_until("\n") is Some(line) else {
+        fail("app exited before ready")
+      }
+      let fields = line.trim().split(" ").to_array()
+      guard fields.length() == 3 && fields[0] == "ready" else {
+        fail("invalid app startup")
+      }
+      let port = @string.parse_int(fields[1])
+      let udp = @string.parse_int(fields[2])
+      assert_true(port > 0 && udp > 0)
+      let path = work + "/capture.pcm"
+      let report = @shell.Cmd(
+        build + "speaker/cmd/cmd.exe",
+        ["127.0.0.1", port.to_string(), "40", path, "flac16", "app-test"],
+        inherit_env=false,
+      ).output(timeout_ms=10000)
+      guard report.exit_code() == 0 else { fail(report.stderr()) }
+      let stats = report.stdout()
+      assert_true(
+        stats.contains("chunks=40 frames=38400") &&
+        stats.contains("dropped=0") &&
+        !stats.contains("udp_samples=0"),
+      )
+      let sound = @fs.read_file(path).binary()
+      assert_eq(sound.length(), 38400 * 4)
+      for i in 0..<38400 {
+        let value = i % 48 * 256 - 6016
+        guard sound[4 * i] == value.to_byte() &&
+          sound[4 * i + 1] == (value >> 8).to_byte() &&
+          sound[4 * i + 2] == (-value).to_byte() &&
+          sound[4 * i + 3] == (-value >> 8).to_byte() else {
+          fail("incorrect host audio at frame \{i}")
+        }
+      }
+      assert_eq(host.wait(), 0)
+      println("moonplay host -> FLAC16 -> speaker: 38400 stereo frames matched")
+    }
+  })
+}

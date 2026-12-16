@@ -1,0 +1,9 @@
+import {
+  "moonplay/core",
+  "moonbitlang/core/buffer",
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/async",
+  "moonbitlang/async/socket",
+}
+
+supported_targets = "native"

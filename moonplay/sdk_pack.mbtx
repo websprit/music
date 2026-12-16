@@ -1,0 +1,123 @@
+----
+import {
+  "moonbitlang/core/env",
+  "moonbitlang/async/fs",
+  "moonbitlang/async/shell",
+}
+----
+
+///|
+/// Leave build caches, local settings, user audio and symlinks out of the SDK.
+async fn copy_sources(src : String, dst : String) -> Unit {
+  @fs.mkdir(dst)
+  for name in @fs.readdir(src, include_hidden=false) {
+    let from = src + "/" + name
+    let to = dst + "/" + name
+    match @fs.kind(from, follow_symlink=false) {
+      Directory => copy_sources(from, to)
+      Regular =>
+        if ["moon.pkg", "module.modulemap", "AndroidManifest.xml"].contains(
+            name,
+          ) ||
+          [
+            ".mbt", ".mbti", ".swift", ".java", ".c", ".h", ".def", ".pro", ".md",
+          ].any(ext => name.has_suffix(ext)) {
+          @fs.write_file(to, @fs.read_file(from))
+        }
+      _ => ()
+    }
+  }
+}
+
+///|
+/// Run after the Apple, Android and Windows builds. A fresh staging directory
+/// prevents zip from resurrecting deleted entries from a previous release.
+async fn main {
+  let stage = @fs.tmpdir(prefix="moonplay-sdk")
+  defer @fs.rmdir(stage, recursive=true)
+  let root = stage + "/moonplay"
+  let apple = "_build/mobile/MoonplayServer.xcframework"
+  let android = "_build/mobile/moonplay-server.aar"
+  let windows = "_build/windows/"
+  let third = root + "/THIRD_PARTY/"
+  let archive = "moonplay-sdk.zip"
+  for path in [apple + "/Info.plist", android, windows + "MINGW-COPYING"] {
+    guard @fs.exists(path) else {
+      fail(
+        "missing \{path}, build platform packages first (server/embed/README.md)",
+      )
+    }
+  }
+  @fs.mkdir(root + "/_build/mobile", recursive=true)
+  @fs.mkdir(root + "/_build/windows")
+  @fs.mkdir(third)
+  for dir in ["core", "server", "speaker"] {
+    copy_sources(dir, root + "/" + dir)
+  }
+  for
+    file in [
+      "moon.mod", "README.md", "MIGRATION.md", "LICENSE", ".gitignore", "app_test.mbtx",
+      "sdk_pack.mbtx", "host_test.mbtx", "interop.mbtx", "cross_build.mbtx", "cross_test.mbtx",
+      "mobile_build.mbtx", "windows_build.mbtx",
+    ] {
+    @fs.write_file(root + "/" + file, @fs.read_file(file))
+  }
+  let header = "server/embed/include/moonplay_server.h"
+  for slice in ["ios-arm64", "ios-arm64-simulator", "macos-arm64"] {
+    let headers = apple + "/" + slice + "/Headers/"
+    @shell.Cmd("cmp", [header, headers + "moonplay_server.h"]).run()
+    @shell.Cmd("cmp", [
+      "server/embed/include/module.modulemap",
+      headers + "module.modulemap",
+    ]).run()
+  }
+  @shell.Cmd("cmp", [header, windows + "moonplay_server.h"]).run()
+  @shell.Cmd("unzip", ["-tq", android]).run()
+  @shell.Cmd("cp", ["-R", apple, android, root + "/_build/mobile"]).run()
+  @shell.Cmd("cp", [
+    windows + "moonplay_server.dll",
+    windows + "moonplay_server.lib",
+    windows + "moonplay_server.h",
+    windows + "worker.exe",
+    windows + "host.exe",
+    root + "/_build/windows",
+  ]).run()
+  let home = @env.get_env_var("MOON_HOME").unwrap_or(
+    @env.get_env_var("HOME").unwrap() + "/.moon",
+  )
+  for
+    (src, name) in [
+      (home + "/lib/core/LICENSE", "MoonBit-Core-LICENSE"),
+      (home + "/lib/core/NOTICE", "MoonBit-Core-NOTICE"),
+      (".mooncakes/moonbitlang/async/LICENSE", "MoonBit-Async-LICENSE"),
+      (windows + "MINGW-COPYING", "MINGW-COPYING"),
+    ] {
+    @fs.write_file(third + name, @fs.read_file(src))
+  }
+  @fs.write_file(
+    root + "/NOTICE",
+    (
+      #|moonplay SDK
+      #|
+      #|This MoonBit port includes work derived from the Rust sender (8f68dc4)
+      #|and C++ client (6f5da13). See LICENSE and MIGRATION.md.
+      #|Copyright 2026 Contributors to the original C++ client (revision 6f5da13)
+      #|
+      #|MoonBit runtime, core and async
+      #|Copyright 2025-2026 International Digital Economy Academy
+      #|See THIRD_PARTY for MoonBit and MinGW-w64 licenses and notices.
+      #|
+    ),
+  )
+  @shell.Cmd(
+    "zip",
+    ["-X", "-q", "-r", archive, "moonplay", "-x", "*/.DS_Store", "*/._*"],
+    cwd=stage,
+  ).run()
+  @shell.Cmd("unzip", ["-tq", archive], cwd=stage).run()
+  let digest = @shell.Cmd("shasum", ["-a", "256", archive], cwd=stage).output()
+  digest.check()
+  @fs.write_file("_build/" + archive, @fs.read_file(stage + "/" + archive))
+  @fs.write_file("_build/" + archive + ".sha256", digest.stdout())
+  println(digest.stdout().trim())
+}

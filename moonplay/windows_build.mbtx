@@ -1,0 +1,286 @@
+----
+import {
+  "moonbitlang/core/env",
+  "moonbitlang/async",
+  "moonbitlang/async/fs",
+  "moonbitlang/async/shell",
+}
+----
+
+///|
+/// Experimental Windows x64 build on Unix with Moon 0.1.20261126 and Zig
+/// 0.14.1. Compile both core and the application for the Windows event loop.
+/// Running a Windows C compiler on C generated for Unix is insufficient.
+async fn windows_c(stage : String, home : String) -> String {
+  let root = @fs.realpath(".")
+  let stdlib = home + "/lib/core"
+  for dir in [stage, home, root] {
+    guard !dir.contains(" ") && !dir.contains("'") else {
+      fail(
+        "the experimental Windows build needs paths without spaces or quotes",
+      )
+    }
+  }
+  let bundle = "/native/release/bundle"
+  let build = "/native/release/build"
+  for part in ["core", "app"] {
+    let core = part == "core"
+    let cwd = if core { stdlib } else { root }
+    let dest = stage + "/" + part
+    let config = (if core { bundle } else { build }) + "/all_pkgs.json"
+    let manifest = @fs.read_file(cwd + "/_build" + config)
+      .text()
+      .replace_all(old=stdlib + "/_build", new=stage + "/core")
+      .replace_all(old=root + "/_build", new=stage + "/app")
+    @fs.mkdir(
+      dest + (if core { bundle } else { build }),
+      recursive=true,
+      allow_exist=true,
+    )
+    @fs.write_file(dest + config, manifest)
+    let plan = [
+      if core {
+        "bundle"
+      } else {
+        "build"
+      },
+      "--target",
+      "native",
+      "--release",
+      "--dry-run",
+      "--target-dir",
+      dest,
+    ]
+    if !core {
+      plan.push("server/embed")
+    }
+    let out = @shell.Cmd("moon", plan, cwd~).output(max_output_bytes=2097152)
+    out.check()
+    let mut compiled = 0
+    for row in out.stdout().split("\n") {
+      // Pass argv directly. Do not run the shell, the host C compiler,
+      // archive steps or any command other than the two compiler phases.
+      guard row.has_prefix("moonc build-package ") ||
+        row.has_prefix("moonc link-core ") else {
+        continue
+      }
+      let line = row
+        .to_owned()
+        .replace_all(old="'", new="")
+        .replace_all(old="$MOON_HOME/lib/core/_build", new=stage + "/core")
+        .replace_all(old="$MOON_HOME", new=home)
+      let args = line[6:].split(" ").map(s => s.to_owned()).to_array()
+      guard args.search("-o") is Some(index) &&
+        index + 1 < args.length() &&
+        args[index + 1].has_prefix(dest + "/") &&
+        !args[index + 1].contains("/../") &&
+        args[index + 1].rev_split_once("/") is Some((parent, _)) &&
+        !args.contains("-cfg") &&
+        !line.contains("$") &&
+        !line.contains("\"") &&
+        !line.contains("\\") else {
+        fail("unrecognized moonc plan, review Windows cross-build flags")
+      }
+      @fs.mkdir(parent, recursive=true, allow_exist=true)
+      args.append(["-cfg", "platform=windows"])
+      @shell.Cmd("moonc", args, cwd~).run()
+      compiled += 1
+    }
+    guard compiled > 0 else { fail("empty compiler plan for " + part) }
+    println("Windows " + part + " compiler steps: " + compiled.to_string())
+  }
+  let path = stage + "/app" + build + "/server/embed/embed.c"
+  let text = @fs.read_file(path).text()
+  guard text.contains("moonplay_sender_main") &&
+    text.contains("moonbitlang_async_make_socket_read_io_result") else {
+    fail("expected Windows socket implementation in generated C")
+  }
+  path
+}
+
+///|
+/// MoonBit's official Windows C toolchain uses MSVC. For this cross-build
+/// only, use Clang's MS extensions on copies of the six guarded sources.
+/// Fail if their assumptions change. Leave the installed files untouched.
+async fn clang_source(source : String, out : String) -> String {
+  if !["/fs.c", "/thread_pool.c", "/event_bus.c"].any(s => source.has_suffix(s)) {
+    return source
+  }
+  let guard_text = "#ifndef _MSC_VER\n#error \"Currently only MSVC is supported on Windows\"\n#endif"
+  let content = @fs.read_file(source).text()
+  guard content.split(guard_text).count() == 2 else {
+    fail("review MSVC guard in " + source)
+  }
+  @fs.write_file(
+    out,
+    content.replace(old=guard_text, new="/* Experimental Clang build. */"),
+  )
+  out
+}
+
+///|
+async fn main {
+  guard @env.get_env_var("ZIG_HOME") is Some(zig_home) else {
+    fail("set ZIG_HOME to a Zig 0.14.1 directory containing zig and lib/")
+  }
+  let zig = zig_home + "/zig"
+  let version = @shell.Cmd(zig, ["version"]).output()
+  version.check()
+  guard version.stdout().trim() == "0.14.1" else { fail("expected Zig 0.14.1") }
+  let home = @fs.realpath(
+    @env.get_env_var("MOON_HOME").unwrap_or(
+      @env.get_env_var("HOME").unwrap() + "/.moon",
+    ),
+  )
+  let tmp = @fs.tmpdir(prefix="moonplay-windows")
+  defer @fs.rmdir(tmp, recursive=true)
+  let stage = @fs.realpath(tmp)
+  @shell.Cmd("moon", [
+    "build", "--target", "native", "--release", "--deny-warn", "server/embed",
+  ]).run()
+  let generated = windows_c(stage, home)
+  let sources = [
+    generated, "server/embed/bridge.c", "core/opus/opus.c", "core/transport/clock.c",
+  ]
+  for
+    name in [
+      "internal/c_buffer/stub", "types/stub", "internal/env_util/stub", "internal/os_string/stub",
+      "os_error/stub", "internal/fd_util/stub", "internal/event_loop/iocp", "internal/event_loop/thread_pool",
+      "internal/event_loop/io_windows", "internal/event_loop/process", "internal/event_loop/stdio",
+      "internal/event_loop/fs", "internal/event_loop/event_bus", "fs/stub", "fs/dir",
+      "fs/watch_windows", "socket/socket", "tls/schannel",
+    ] {
+    sources.push(".mooncakes/moonbitlang/async/src/" + name + ".c")
+  }
+  for
+    name in [
+      "runtime", "backtrace", "env", "signal", "c_buffer", "dir", "iocp", "event_bus",
+      "fd_util", "fs", "io_windows", "schannel", "process", "socket", "stdio", "sync_io",
+      "thread_pool", "tty", "utf", "watch_windows",
+    ] {
+    sources.push(home + "/lib/runtime/" + name + ".c")
+  }
+  // Keep runtime internals private to the DLL. Both archive and DLL
+  // use the same objects. Only the C API is exported via the .def file.
+  @shell.Cmd("cp", ["-R", home + "/include", stage + "/include"]).run()
+  let header = stage + "/include/moonbit.h"
+  let content = @fs.read_file(header).text()
+  guard content.split("__declspec(dllexport)").count() == 3 else {
+    fail("review MoonBit DLL export definitions")
+  }
+  @fs.write_file(
+    header,
+    content.replace_all(old="__declspec(dllexport)", new=""),
+  )
+  let base = [
+    "cc", "-target", "x86_64-windows-gnu", "-D_WIN32_WINNT=0x0a00", "-O1",
+  ]
+  let jobs : Array[async () -> String] = []
+  for i, src in sources {
+    jobs.push(() => {
+      let name = stage + "/part-\{i}"
+      let source = clang_source(src, name + ".c")
+      let obj = name + ".o"
+      let args = base.copy()
+      // Mingw headers in this Zig release lack SO_REUSE_MULTICASTPORT.
+      args.append([
+        "-std=gnu11",
+        "-fms-extensions",
+        "-DSO_REUSE_MULTICASTPORT=12296",
+        "-fwrapv",
+        "-ffp-contract=off",
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-fno-strict-aliasing",
+        "-I" + stage + "/include",
+        "-Iserver/embed",
+        "-c",
+        source,
+        "-o",
+        obj,
+      ])
+      @shell.Cmd(zig, args).run()
+      obj
+    })
+  }
+  let objs = @async.all(jobs, max_concurrent=6)
+  let archive = stage + "/libmoonplay_server.a"
+  let pack = ["ar", "rcs", archive]
+  pack.append(objs)
+  @shell.Cmd(zig, pack).run()
+  let defs = zig_home + "/lib/libc/mingw/lib-common/"
+  for
+    (name, lib) in [
+      ("api-ms-win-core-path-l1-1-0", "Pathcch"),
+      ("iphlpapi", "Iphlpapi"),
+    ] {
+    @shell.Cmd(zig, [
+      "dlltool",
+      "-m",
+      "i386:x86-64",
+      "-d",
+      defs + name + ".def",
+      "-l",
+      stage + "/lib" + lib + ".a",
+    ]).run()
+  }
+  let exe = stage + "/host.exe"
+  let common = [
+    archive,
+    "-L" + stage,
+    "-ldbghelp",
+    "-lshell32",
+    "-lws2_32",
+    "-lmswsock",
+    "-lsecur32",
+    "-lcrypt32",
+    "-lbcrypt",
+    "-lntdll",
+    "-ladvapi32",
+  ]
+  let link = base.copy()
+  link.append([
+    "-s", "-std=c11", "-Iserver/embed/include", "server/embed/examples/host.c",
+  ])
+  link.append(common)
+  link.append(["-o", exe])
+  @shell.Cmd(zig, link).run()
+  let dll = stage + "/moonplay_server.dll"
+  let dll_args = base.copy()
+  dll_args.append([
+    "-s", "-shared", "server/embed/platform/windows/moonplay_server.def",
+  ])
+  dll_args.append(common)
+  dll_args.append(["-o", dll])
+  @shell.Cmd(zig, dll_args).run()
+  let import_lib = stage + "/moonplay_server.lib"
+  @shell.Cmd(zig, [
+    "dlltool", "-m", "i386:x86-64", "-d", "server/embed/platform/windows/moonplay_server.def",
+    "-l", import_lib,
+  ]).run()
+  let worker = stage + "/worker.exe"
+  let app = base.copy()
+  app.append([
+    "-s", "-std=c11", "-Wall", "-Wextra", "-Werror", "-municode", "-Iserver/embed/include",
+    "server/embed/examples/windows/host.c", import_lib, "-o", worker,
+  ])
+  @shell.Cmd(zig, app).run()
+  let dir = "_build/windows"
+  @fs.mkdir(dir, recursive=true, allow_exist=true)
+  @shell.Cmd("cp", [
+    exe,
+    archive,
+    dll,
+    import_lib,
+    worker,
+    stage + "/libPathcch.a",
+    stage + "/libIphlpapi.a",
+    "server/embed/include/moonplay_server.h",
+    dir,
+  ]).run()
+  @fs.write_file(
+    dir + "/MINGW-COPYING",
+    @fs.read_file(zig_home + "/lib/libc/mingw/COPYING"),
+  )
+  println("Linked x64 " + dir + "/host.exe, moonplay_server.dll and worker.exe")
+}

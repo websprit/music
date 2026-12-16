@@ -1,0 +1,93 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "moonplay/core"
+
+import {
+  "moonbitlang/core/json",
+}
+
+// Values
+pub const AUDIO_CHUNK : Byte = 4
+
+pub const HEARTBEAT : UInt16 = 2
+
+pub const RESPONSE : UInt16 = 1
+
+pub const WS_PATH : String = "/moonplay"
+
+pub fn device_hash(String) -> UInt32
+
+pub fn normalize_channel_role(String) -> String?
+
+pub fn opus_format() -> AudioFormat
+
+pub fn playback_rates() -> Array[Int32]
+
+pub fn time_number(Int64) -> @json.Json
+
+pub fn timeline_offset_us(Int64, Int32) -> Int64
+
+// Errors
+pub(all) suberror WireError {
+  ShortFrame(Int32)
+  ShortPacket(Int32)
+  InvalidMagic
+  UnsupportedVersion(Int32)
+  InvalidMessage(String)
+  InvalidPcm
+}
+
+// Types and methods
+#derive(Eq, @json.FromJson, @json.ToJson)
+pub(all) struct AudioFormat {
+  codec : String
+  sample_rate : Int32
+  channels : Int32
+  bit_depth : Int32
+}
+pub fn AudioFormat::is_pcm(Self) -> Bool
+pub fn AudioFormat::is_playable(Self) -> Bool
+pub fn AudioFormat::pcm_frames(Self, BytesView) -> Int32 raise WireError
+pub fn AudioFormat::wav_header(Self, Int64) -> Bytes raise WireError
+
+pub(all) struct Frame {
+  kind : Byte
+  timestamp_us : Int64
+  payload : BytesView
+}
+pub fn Frame::decode(BytesView) -> Self raise WireError
+pub fn Frame::encode(Self) -> Bytes
+
+pub(all) struct Message {
+  kind : String
+  payload : Map[String, @json.Json]
+}
+pub fn Message::decode(StringView) -> Self raise
+pub fn Message::encode(Self) -> String
+pub fn Message::time(Self, String) -> Int64 raise
+
+#derive(Eq)
+pub(all) enum PlayerCommand {
+  Volume(Int32)
+  Mute(Bool)
+  AcousticDelay(Int32)
+  ChannelRole(String)
+}
+pub fn PlayerCommand::decode(@json.Json) -> Self raise
+pub fn PlayerCommand::encode(Self) -> @json.Json
+
+#derive(Eq)
+pub(all) struct SyncPacket {
+  flags : UInt16
+  device_hash : UInt32
+  seq : UInt32
+  t1_us : Int64
+  t2_us : Int64
+  t3_us : Int64
+}
+pub fn SyncPacket::decode(BytesView) -> Self raise WireError
+pub fn SyncPacket::encode(Self) -> Bytes
+pub fn SyncPacket::is_response(Self) -> Bool
+
+// Type aliases
+
+// Traits

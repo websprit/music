@@ -1,0 +1,33 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "moonplay/server"
+
+import {
+  "moonbitlang/async/http",
+  "moonbitlang/async/socket",
+}
+
+// Values
+pub async fn run(bind_ip? : String, port? : Int32, udp_port? : Int32, server_id? : String, name? : String, source_path? : String, pcm? : PcmSource, state_path? : String, discovery_name? : String, control_token? : String, device_token? : String, on_ready? : (Listening) -> Unit raise, await_stop? : async () -> Unit) -> Unit
+
+pub async fn serve(@http.Server, @socket.UdpServer, server_id? : String, name? : String, source_path? : String, pcm? : PcmSource, state_path? : String, discovery_name? : String, control_token? : String, device_token? : String, on_ready? : (Listening) -> Unit raise, await_stop? : async () -> Unit) -> Unit
+
+// Errors
+
+// Types and methods
+pub struct Listening {
+  http : @socket.Addr
+  udp : @socket.Addr
+}
+
+pub(all) struct PcmSource {
+  id : String
+  sample_rate : Int32
+  channels : Int32
+  bit_depth : Int32
+  frames : Int64
+  read_at : async (Int64, Int32) -> Bytes
+}
+
+// Type aliases
+
+// Traits

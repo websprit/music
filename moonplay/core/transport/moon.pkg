@@ -1,0 +1,12 @@
+import {
+  "moonbitlang/async/websocket",
+  "moonbitlang/core/buffer",
+  "moonbitlang/core/encoding/utf8",
+  "moonplay/core",
+}
+
+options(
+  "native-stub": [ "clock.c" ],
+)
+
+supported_targets = "native"

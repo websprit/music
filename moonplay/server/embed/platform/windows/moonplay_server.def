@@ -1,0 +1,3 @@
+LIBRARY moonplay_server.dll
+EXPORTS
+    moonplay_server_run

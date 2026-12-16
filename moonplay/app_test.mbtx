@@ -1,0 +1,304 @@
+----
+import {
+  "moonbitlang/core/env",
+  "moonbitlang/core/string",
+  "moonbitlang/async",
+  "moonbitlang/async/fs",
+  "moonbitlang/async/http",
+  "moonbitlang/async/process",
+  "moonbitlang/async/shell",
+}
+----
+
+///|
+fn setting(name : String, fallback : String) -> String {
+  @env.get_env_var(name).unwrap_or(fallback)
+}
+
+///|
+fn adb(serial : String, args : Array[String]) -> @shell.Cmd {
+  let cmd = ["-s", serial]
+  cmd.append(args)
+  @shell.Cmd(setting("ANDROID_HOME", "") + "/platform-tools/adb", cmd)
+}
+
+///|
+async fn prepare_android(work : String) -> Unit {
+  guard @env.get_env_var("ANDROID_HOME") is Some(sdk) &&
+    @env.get_env_var("JAVA_HOME") is Some(jdk) else {
+    fail("set ANDROID_HOME and JAVA_HOME")
+  }
+  let source = "server/embed/examples/android/"
+  let classes = work + "/classes"
+  // Exercise the packaged API and JNI library, not a separately compiled copy.
+  let aar = @fs.realpath("_build/mobile/moonplay-server.aar")
+  @shell.Cmd(
+    jdk + "/bin/jar",
+    ["--extract", "--file", aar, "classes.jar", "jni/arm64-v8a/libmoonplay.so"],
+    cwd=work,
+  ).run()
+  let library = work + "/classes.jar"
+  let tools = setting("MOONPLAY_BUILD_TOOLS", "36.1.0")
+  let platform = setting("MOONPLAY_ANDROID_PLATFORM", "android-36")
+  @shell.Cmd(jdk + "/bin/javac", [
+    "--release",
+    "11",
+    "-encoding",
+    "UTF-8",
+    "-d",
+    classes,
+    "-classpath",
+    library,
+    source + "HostTest.java",
+  ]).run()
+  let args = [
+    "--min-api",
+    "28",
+    "--lib",
+    sdk + "/platforms/" + platform + "/android.jar",
+    "--output",
+    work + "/host-test.jar",
+    library,
+  ]
+  let folder = classes + "/org/moonplay/example/"
+  for file in @fs.readdir(folder) {
+    if file.has_suffix(".class") {
+      args.push(folder + file)
+    }
+  }
+  @shell.Cmd(sdk + "/build-tools/" + tools + "/d8", args).run()
+}
+
+///|
+async fn verify(
+  work : String,
+  exe : String,
+  args : Array[String],
+  android? : String,
+) -> Unit {
+  @async.with_timeout(20000, () => {
+    @async.with_task_group() <| group => {
+      let (log, stdout) = @process.read_from_process()
+      defer log.close()
+      let host = @process.spawn(group, exe, args, stdout~)
+      guard log.read_until("\n") is Some(line) else {
+        fail("app exited before ready")
+      }
+      let fields = line.trim().split(" ").to_array()
+      guard fields.length() == 3 && fields[0] == "ready" else {
+        fail("unexpected app output: " + line)
+      }
+      let tcp = @string.parse_int(fields[1])
+      let udp = @string.parse_int(fields[2])
+      assert_true(tcp > 0 && tcp <= 65535 && udp > 0 && udp <= 65535)
+      let port = match android {
+        Some(serial) => {
+          // adb forwards TCP only. WebSocket clock samples must suffice.
+          let out = adb(serial, ["forward", "tcp:0", "tcp:\{tcp}"]).output()
+          out.check()
+          let forwarded = @string.parse_int(out.stdout().trim())
+          assert_true(forwarded > 0 && forwarded <= 65535)
+          forwarded
+        }
+        None => tcp
+      }
+      defer (if android is Some(serial) {
+        @async.protect_from_cancel(() => {
+          adb(serial, ["forward", "--remove", "tcp:\{port}"]).run(
+            timeout_ms=5000,
+          )
+        })
+      })
+      // The speaker can open the stream but cannot read the control snapshot.
+      let url = "http://127.0.0.1:\{port}/api/v1/snapshot"
+      let (denied, _) = @http.get(url, headers={
+        "Authorization": "Bearer test-speaker",
+      })
+      assert_eq(denied.code, 401)
+      let (accepted, snapshot) = @http.get(url, headers={
+        "Authorization": "Bearer test-control",
+      })
+      assert_eq(accepted.code, 200)
+      let from_pcm = args.last().unwrap().has_suffix(".pcm")
+      let kind = if from_pcm { "pcm" } else { "file" }
+      guard snapshot.text().contains("\"kind\":\"" + kind + "\"") &&
+        !snapshot.text().contains("memory-") else {
+        fail("incorrect public source")
+      }
+      let path = work + "/" + kind + ".pcm"
+      let speaker = "_build/native/release/build/speaker/cmd/cmd.exe"
+      let out = @shell.Cmd(
+        speaker,
+        ["127.0.0.1", port.to_string(), "100", path, "flac16", "app-test"],
+        env={ "MOONPLAY_DEVICE_TOKEN": "test-speaker" },
+        inherit_env=false,
+      ).output(timeout_ms=10000)
+      out.check()
+      let stats = out.stdout()
+      guard stats.contains(
+          "chunks=100 frames=88200 bytes=352800 dropped=0 retries=0",
+        ) &&
+        stats.contains("ws_samples=") &&
+        !stats.contains("ws_samples=0") &&
+        (
+          android is Some(_) ||
+          (stats.contains("udp_samples=") && !stats.contains("udp_samples=0"))
+        ) else {
+        fail("invalid audio or clock metrics: " + stats)
+      }
+      let actual = @fs.read_file(path).binary()
+      let expected = @fs.read_file(work + "/expected.pcm").binary()
+      guard actual.length() == 352800 && actual == expected else {
+        fail("PCM differs from fixture")
+      }
+      assert_eq(host.wait(), 0)
+      println(kind + " " + stats.trim().to_owned())
+    }
+  })
+}
+
+///|
+/// Check a real Swift or Java/JNI host and a separate speaker. This does
+/// not boot or create any devices, install apps, or open a LAN listener.
+async fn main {
+  let args = @env.args()
+  guard (args.length() == 2 && args[1] == "macos") ||
+    (args.length() == 3 && args[1] is ("ios-sim" | "android")) else {
+    fail("usage: app_test.mbtx -- macos | ios-sim UDID | android emulator-PORT")
+  }
+  let target = args[1]
+  let work = @fs.tmpdir(prefix="moonplay-app")
+  defer @fs.rmdir(work, recursive=true)
+  @shell.Cmd("moon", [
+    "build", "--target", "native", "--release", "--deny-warn", "speaker/cmd",
+  ]).run()
+  let wav = work + "/source.wav"
+  let flac = work + "/music.flac"
+  @shell.Cmd("ffmpeg", [
+    "-v", "error", "-f", "lavfi", "-i", "sine=frequency=523:sample_rate=44100:duration=2",
+    "-ac", "2", "-c:a", "pcm_s16le", wav,
+  ]).run()
+  @shell.Cmd("ffmpeg", [
+    "-v",
+    "error",
+    "-i",
+    wav,
+    "-f",
+    "s16le",
+    work + "/expected.pcm",
+  ]).run()
+  @shell.Cmd("ffmpeg", ["-v", "error", "-i", wav, "-c:a", "flac", flac]).run()
+  if target == "android" {
+    let serial = args[2]
+    guard serial.strip_prefix("emulator-") is Some(n) &&
+      !n.is_empty() &&
+      n.iter().all(c => c.is_ascii_digit()) else {
+      fail("specify an Android emulator serial from adb devices")
+    }
+    prepare_android(work)
+    let out = adb(serial, [
+      "shell", "mktemp", "-d", "/data/local/tmp/moonplay.XXXXXXXX",
+    ]).output()
+    out.check()
+    let dir = out.stdout().trim().to_owned()
+    guard dir.strip_prefix("/data/local/tmp/moonplay.") is Some(id) &&
+      id.length() == 8 &&
+      id
+      .iter()
+      .all(c => {
+        c.is_ascii_digit() || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+      }) else {
+      fail("invalid Android temporary directory")
+    }
+    defer @async.protect_from_cancel(() => {
+      adb(serial, [
+        "shell",
+        "rm",
+        "-f",
+        dir + "/libmoonplay.so",
+        dir + "/host-test.jar",
+        dir + "/music.flac",
+        dir + "/expected.pcm",
+      ]).run(timeout_ms=5000)
+      adb(serial, ["shell", "rmdir", dir]).run(timeout_ms=5000)
+    })
+    adb(serial, [
+      "push",
+      work + "/jni/arm64-v8a/libmoonplay.so",
+      work + "/host-test.jar",
+      flac,
+      work + "/expected.pcm",
+      dir + "/",
+    ]).run(timeout_ms=10000)
+    for input in ["music.flac", "expected.pcm"] {
+      verify(
+        work,
+        setting("ANDROID_HOME", "") + "/platform-tools/adb",
+        [
+          "-s",
+          serial,
+          "shell",
+          "env",
+          "CLASSPATH=" + dir + "/host-test.jar",
+          "app_process",
+          "/system/bin",
+          "org.moonplay.example.HostTest",
+          dir + "/libmoonplay.so",
+          dir + "/" + input,
+        ],
+        android=serial,
+      )
+    }
+  } else {
+    let exe = work + "/host-swift"
+    let (sdk, arch, slice) = if target == "macos" {
+      ("macosx", "arm64-apple-macosx13.0", "macos-arm64")
+    } else {
+      (
+        "iphonesimulator", "arm64-apple-ios16.0-simulator", "ios-arm64-simulator",
+      )
+    }
+    let library = "_build/mobile/MoonplayServer.xcframework/" + slice
+    let path = @shell.Cmd("xcrun", ["--sdk", sdk, "--show-sdk-path"]).output()
+    path.check()
+    let swift = "server/embed/examples/apple/"
+    @shell.Cmd("xcrun", [
+      "--sdk",
+      sdk,
+      "swiftc",
+      "-target",
+      arch,
+      "-sdk",
+      path.stdout().trim().to_owned(),
+      "-swift-version",
+      "6",
+      "-warnings-as-errors",
+      "-I" + library + "/Headers",
+      "server/embed/platform/apple/MoonplaySender.swift",
+      swift + "main.swift",
+      library + "/libmoonplay_server.a",
+      "-o",
+      exe,
+    ]).run()
+    for
+      input in [
+        if target == "macos" {
+          wav
+        } else {
+          flac
+        },
+        work + "/expected.pcm",
+      ] {
+      if target == "macos" {
+        verify(work, exe, [input])
+      } else {
+        verify(work, "xcrun", ["simctl", "spawn", args[2], exe, input])
+      }
+    }
+  }
+  println(
+    "moonplay " +
+    target +
+    " -> FLAC16 -> speaker: 88200 stereo frames matched per source",
+  )
+}

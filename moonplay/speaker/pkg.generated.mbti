@@ -1,0 +1,43 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "moonplay/speaker"
+
+import {
+  "moonplay/core",
+}
+
+// Values
+pub async fn receive(String, Int32, client_id? : String, ws_path? : String, limit? : Int32, max_retries? : Int32, keep_late? : Bool, on_retry? : (Int32) -> Unit, bits? : Int32, udp? : Bool, codec? : String, token? : String, audio_latency_us? : Int32, playout? : Playout, on_format? : async (@core.AudioFormat) -> Unit, on_pcm~ : async (@core.AudioFormat, @core.Frame) -> Unit) -> Report
+
+// Errors
+
+// Types and methods
+pub(all) struct Playout {
+  lead_us : Int64
+  queued_frames : () -> Int32?
+  flush : () -> Unit raise
+}
+
+pub(all) struct Report {
+  retries : Int32
+  chunks : Int32
+  frames : Int64
+  bytes : Int64
+  first_pts_us : Int64
+  last_pts_us : Int64
+  dropped : Int32
+  late : Int32
+  late_kept : Int32
+  max_late_us : Int64
+  out_of_order : Int32
+  queue_overruns : Int32
+  no_clock : Int32
+  playout_cuts : Int32
+  udp_samples : Int32
+  ws_samples : Int32
+  correction_ppm : Double
+  hard_adjustments : Int32
+}
+
+// Type aliases
+
+// Traits

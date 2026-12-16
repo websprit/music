@@ -1,0 +1,146 @@
+----
+import {
+  "moonbitlang/core/env",
+  "moonbitlang/async/fs",
+  "moonbitlang/async/shell",
+}
+----
+
+///|
+/// Compile the native backend's generated C and Linux async bindings using the
+/// Linux desktop and RK3308 speaker toolchains. Keep generated
+/// binaries under _build, never in the original projects or in the SDK.
+async fn main {
+  let args = @env.args()
+  if args.length() != 2 || args[1] == "--help" {
+    println("moon run --target native cross_build.mbtx -- amd64|arm64|rk3308")
+    return
+  }
+  let target = args[1]
+  if target == "rk3308" {
+    build(target, "speaker")
+  } else {
+    build(target, "server")
+    build(target, "speaker")
+  }
+}
+
+///|
+async fn build(target : String, component : String) -> Unit {
+  let (platform, image, cc) = match target {
+    "rk3308" =>
+      (
+        "amd64", "rk3308-buildroot-sdk:local", "arm-buildroot-linux-gnueabihf-gcc",
+      )
+    "amd64" | "arm64" =>
+      (
+        target,
+        @env.get_env_var("MOONPLAY_LINUX_IMAGE").unwrap_or(
+          "moonplay-linux-builder:\{target}",
+        ),
+        "gcc",
+      )
+    _ => fail("unknown Linux build target \{target}")
+  }
+  let root = @fs.realpath(".")
+  let home = match @env.get_env_var("MOON_HOME") {
+    Some(path) => path
+    None => @env.get_env_var("HOME").unwrap() + "/.moon"
+  }
+  @shell.Cmd("moon", [
+    "build",
+    "--target",
+    "native",
+    "--release",
+    "--deny-warn",
+    component + "/cmd",
+  ]).run()
+  @fs.mkdir("_build/linux", recursive=true, allow_exist=true)
+  let archive = if target == "rk3308" {
+    @env.get_env_var("MOONPLAY_OPUS_ARCHIVE")
+  } else {
+    None
+  }
+  let command = [
+    "run",
+    "--rm",
+    "--pull",
+    "never",
+    "--network",
+    "none",
+    "--platform",
+    "linux/" + platform,
+    "-v",
+    root + ":/src:ro",
+    "-v",
+    home + "/include:/mb/include:ro",
+    "-v",
+    home + "/lib/runtime:/mb/runtime:ro",
+    "-v",
+    root + "/_build/linux:/out",
+  ]
+  if archive is Some(path) {
+    let absolute = @fs.realpath(path)
+    command.append(["-v", absolute + ":/opt/moonplay-opus.a:ro"])
+  }
+  command.append(["-w", "/src", image, cc, "-O1"])
+  if target == "rk3308" {
+    command.append(["-mno-unaligned-access", "-I/src/speaker/rk3308/include"])
+  }
+  command.append([
+    "-fwrapv",
+    "-ffunction-sections",
+    "-fdata-sections",
+    "-ffp-contract=off",
+    "-fno-strict-aliasing",
+    "-I/mb/include",
+    "_build/native/release/build/\{component}/cmd/cmd.c",
+    "core/opus/opus.c",
+    "core/transport/clock.c",
+  ])
+  if component == "speaker" {
+    command.push("speaker/alsa/alsa.c")
+  }
+  // moonbitlang/async 0.22.11, Linux epoll and inotify implementations.
+  for
+    name in [
+      "internal/c_buffer/stub", "types/stub", "internal/env_util/stub", "internal/os_string/stub",
+      "os_error/stub", "internal/fd_util/stub", "internal/event_loop/epoll", "internal/event_loop/thread_pool",
+      "internal/event_loop/io_unix", "internal/event_loop/process", "internal/event_loop/stdio",
+      "internal/event_loop/fs", "internal/event_loop/event_bus", "fs/stub", "fs/dir",
+      "fs/watch_inotify", "process/unix", "socket/socket", "tls/openssl",
+    ] {
+    command.push(".mooncakes/moonbitlang/async/src/\{name}.c")
+  }
+  for
+    name in [
+      "runtime", "backtrace", "env", "signal", "c_buffer", "dir", "epoll", "event_bus",
+      "fd_util", "fs", "io_unix", "openssl", "process", "socket", "stdio", "sync_io",
+      "thread_pool", "tty", "utf", "watch_inotify",
+    ] {
+    command.push("/mb/runtime/\{name}.c")
+  }
+  if component == "server" {
+    // Ship the encoder with this optional Linux executable.
+    command.append([
+      "-DMOONPLAY_STATIC_OPUS_ENCODER", "-Wl,-Bstatic", "-lopus", "-Wl,-Bdynamic",
+    ])
+  }
+  let suffix = if archive is Some(_) {
+    command.append(["-DMOONPLAY_STATIC_OPUS_DECODER", "/opt/moonplay-opus.a"])
+    "-opus"
+  } else {
+    ""
+  }
+  let output = "\{component}-\{target}\{suffix}"
+  command.append([
+    "-Wl,--gc-sections",
+    "-lm",
+    "-ldl",
+    "-pthread",
+    "-o",
+    "/out/" + output,
+  ])
+  @shell.Cmd("docker", command).run()
+  println("Built _build/linux/" + output)
+}
