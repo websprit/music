@@ -1,0 +1,45 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "moonplay/core/mdns"
+
+import {
+  "moonbitlang/core/json",
+}
+
+// Values
+pub const MAX_PACKET : Int32 = 4096
+
+pub fn parse_reply(Bytes, UInt32, Int32, speaker? : Bool) -> Array[Endpoint] raise
+
+pub fn query(speaker? : Bool) -> Bytes
+
+pub fn usable(UInt32) -> Bool
+
+// Errors
+
+// Types and methods
+#derive(Eq, @json.ToJson)
+pub(all) struct Endpoint {
+  name : String
+  server_id : String?
+  host : String
+  port : Int32
+  auth : String
+  path : String
+}
+
+pub struct Service {
+  kind : String
+  server_id : String
+  instance : String
+  host : String
+  port : Int32
+  ip : UInt32
+  bearer : Bool
+}
+pub fn Service::goodbye(Self) -> Bytes
+pub fn Service::new(String, UInt32, Int32, Bool, speaker? : Bool, server_id? : String) -> Self raise
+pub fn Service::reply(Self, Bytes, Int32) -> (Bytes, Bool)? raise
+
+// Type aliases
+
+// Traits

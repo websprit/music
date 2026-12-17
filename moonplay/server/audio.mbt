@@ -72,12 +72,19 @@ fn tone_chunks() -> Array[Array[Int32]] {
 ///|
 priv enum Outgoing {
   Text(String)
+  Binary(Bytes)
   Time(Int64, Int64)
   Audio(Bytes, Int64, Int32)
 }
 
 ///|
 priv struct Player {
+  session : SessionMarker
+  mut reported : Reported
+  mut pending_role : (String, Int64)?
+  mut disruptions : Int32
+  mut pressure : Bool
+  mut total_drops : Int32
   name : String
   advertised_capacity : Int32
   peer : @socket.Addr?
@@ -85,6 +92,7 @@ priv struct Player {
   hash : UInt32
   mut last_udp : Int64?
   mut closed : Bool
+  mut audio_marked : Bool?
   tracker : BufferTracker
   out : @aqueue.Queue[Outgoing]
   waiting : @queue.Queue[(Int64, Bytes)]
@@ -92,6 +100,13 @@ priv struct Player {
   mut ready_at : Int64
   mut generation : Int32
   mut role : String
+  mut supported : Array[String]?
+  mut roles : Array[String]
+  mut artwork_channels : Array[Json]
+  mut slow_writes : Int32
+  mut worst_write : Int64
+  mut buffer_extra : Int64
+  mut pending_delay : (Int32, Int64)?
   mut acoustic_delay_us : Int32
   mut audio_latency_us : Int32
   mut pending_volume : (Int32, Int64)?
@@ -117,15 +132,28 @@ priv struct Room {
   mut group_volume : Int32?
   mut group_mute : Bool?
   mut preserve_offsets : Bool
+  mut pair : Stereo?
   mut removed : Bool
   origin : Int64
-  rate : Int32
+  mut rate : Int32
   players : Map[String, Player]
-  app_input : Bool
-  timeline : Timeline
+  mut app_input : Bool
+  mut timeline : Timeline
+  mut track : Track
+  mut worker : @async.Task[Unit]?
+  mut dsp_spec : Json
+  mut processor : @dsp.Processor?
+  mut prior_processor : @dsp.Processor?
+  mut fade_dsp : Bool
+  mut measuring : Bool
+  mut calibration : Calibration?
+  mut playlist : Playlist?
+  mut preview : Preview?
   lanes : Map[Int32, Resampler]
   mut encoder : @opus.Encoder?
   mut opus_active : Bool
+  mut bitrate : Int32
+  mut stable_seconds : Int32
   mut frame_index : Int32
 }
 
@@ -142,17 +170,22 @@ fn Player::enqueue(
 ) -> Unit raise {
   if self.waiting.length() >= 532 {
     ignore(self.waiting.pop())
-    self.drops += 1
+    self.drop_packet()
   }
   self.waiting.push((pts, wire))
+  self.drain(now)
+}
+
+///|
+fn Player::drain(self : Player, now : Int64) -> Unit raise {
   let playhead = now + self.advance_us()
   while self.waiting.peek() is Some((time, packet)) {
-    if time > playhead + LEAD_US {
+    if time > playhead + LEAD_US + self.buffer_extra {
       break
     }
     if time + 20000L <= playhead {
       ignore(self.waiting.pop())
-      self.drops += 1
+      self.drop_packet()
       continue
     }
     if !self.tracker.fits(playhead, packet.length(), 20000L) {
@@ -163,7 +196,7 @@ fn Player::enqueue(
       self.tracker.register(time + 20000L, packet.length(), 20000L)
       self.drops = 0
     } else {
-      self.drops += 1
+      self.drop_packet()
     }
   }
   if self.drops >= 150 {
@@ -183,8 +216,8 @@ fn Player::advance_us(self : Player) -> Int64 {
 fn Room::prepare_ahead(self : Room) -> Int64 {
   let t = self.timeline
   for _, p in self.players {
-    if p.available && !p.closed {
-      t.ahead = t.ahead.max(p.advance_us())
+    if p.audio() && p.available && !p.closed {
+      t.ahead = t.ahead.max(p.advance_us() + p.buffer_extra)
     }
   }
   t.ahead
@@ -193,7 +226,7 @@ fn Room::prepare_ahead(self : Room) -> Int64 {
 ///|
 fn Room::reset_codec(self : Room) -> Unit {
   if self.opus_active {
-    self.encoder = @opus.Encoder::new()
+    self.encoder = @opus.Encoder::new(bitrate=self.bitrate)
     self.opus_active = false
   }
 }
@@ -208,15 +241,19 @@ fn Room::publish(
   samples : Array[Int32],
 ) -> Unit raise {
   let converted : Map[Int32, Array[Int32]] = Map([])
-  let encoded : Map[(String, Int32, Int32), Bytes] = Map([])
+  let encoded : Map[(String, Int32, Int32, Int32), Bytes] = Map([])
   let mut has_opus = false
+  self.visualize(pts, samples)
   for _, player in self.players {
-    if player.closed || !player.available || now < player.ready_at {
+    if !player.audio() ||
+      player.closed ||
+      !player.available ||
+      now < player.ready_at {
       continue
     }
     let format = player.format
     let rate = format.sample_rate
-    let key = (format.codec, rate, format.bit_depth)
+    let key = (format.codec, rate, format.bit_depth, format.channels)
     let resampler = self.lanes.get_or_init(rate, () => {
       Resampler::new(self.rate, rate, 2)
     })
@@ -235,7 +272,14 @@ fn Room::publish(
       (if encoder is Some(enc) { enc.delay_us } else { 0L })
     let wire = encoded.get_or_init(key, () => {
       let pcm = converted.get_or_init(rate, () => resampler.process(samples))
-      let raw = encode_pcm(pcm, format.bit_depth)
+      let raw = if format.channels == 1 {
+        encode_pcm(
+          Array::makei(pcm.length() / 2, i => (pcm[2 * i] + pcm[2 * i + 1]) / 2),
+          format.bit_depth,
+        )
+      } else {
+        encode_pcm(pcm, format.bit_depth)
+      }
       let payload = if encoder is Some(enc) {
         enc.encode(raw)
       } else if format.codec == "flac" {
@@ -264,18 +308,63 @@ fn Room::publish(
 }
 
 ///|
-async fn Room::stream(self : Room, source : Source?) -> Unit {
+async fn Room::stream(
+  self : Room,
+  multi : Multiroom,
+  group : @async.TaskGroup[Unit],
+) -> Unit {
+  let source = self.track.source
   let tone = tone_chunks()
   let reader = source.map(src => (src.reader)())
   let mut tick = 0L
   let timeline = self.timeline
   while !self.removed {
+    if self.measuring {
+      @async.sleep(10)
+      continue
+    }
     let now = @transport.now_us() - self.origin
-    if self.players.is_empty() || timeline.state != Playing {
+    if self.track.live is Some(input) {
+      input.expire(now + self.origin)
+    }
+    // Drain the last packet even if its receiver disconnected. A late tick
+    // must not keep extending the end of a finite queue.
+    let end_of_list = timeline.epoch is Some(_) &&
+      timeline.frames > 0L &&
+      timeline.first_frame + tick * (self.rate / 50).to_int64() >=
+      timeline.frames &&
+      self.playlist is Some(list) &&
+      list.successor(true) is None
+    if timeline.state == Playing &&
+      (
+        end_of_list ||
+        (self.track.live is Some(live) && live.finished && live.buffered == 0)
+      ) {
+      let until = if timeline.epoch is Some(epoch) {
+        epoch + tick * 20000L + LEAD_US
+      } else {
+        now
+      }
+      if until > now {
+        for _, p in self.players {
+          if !p.closed {
+            p.drain(now)
+          }
+        }
+        @async.sleep(5)
+      } else {
+        multi.finish_track(self, group)
+      }
+      continue
+    }
+    if !self.players
+      .values()
+      .any(p => !p.closed && (p.audio() || p.roles.contains("visualizer@v1"))) ||
+      timeline.state != Playing {
       self.reset_codec()
       tick = 0L
       if timeline.epoch is Some(_) {
-        timeline.restart(0L)
+        timeline.restart(timeline.position(now))
       }
       self.lanes.clear()
       @async.sleep(10)
@@ -284,11 +373,21 @@ async fn Room::stream(self : Room, source : Source?) -> Unit {
     if timeline.epoch is None &&
       !self.players
       .values()
-      .any(p => !p.closed && p.available && now >= p.ready_at) {
+      .any(p => {
+        ((p.audio() && p.available) || p.roles.contains("visualizer@v1")) &&
+        !p.closed &&
+        now >= p.ready_at
+      }) {
       @async.sleep(5)
       continue
     }
     let generation = timeline.generation
+    if self.track.live is Some(live) {
+      if live.buffered == 0 && timeline.epoch is None {
+        @async.sleep(5)
+        continue
+      }
+    }
     let ahead = self.prepare_ahead()
     if timeline.epoch is None {
       self.frame_index = 0
@@ -310,17 +409,34 @@ async fn Room::stream(self : Room, source : Source?) -> Unit {
       continue
     }
     let first = timeline.first_frame + tick * (self.rate / 50).to_int64()
-    let samples = match reader {
-      None => {
-        let index = (first / 960L % 5L).to_int()
-        let skip = (first % 960L).to_int() * 2
-        if skip == 0 {
-          tone[index]
-        } else {
-          tone[index][skip:].to_owned() +
-          tone[(index + 1) % 5][:skip].to_owned()
-        }
+    if self.playlist is Some(list) && timeline.frames > 0L {
+      let remaining = timeline.frames - first
+      if remaining <= self.rate.to_int64() * 12L &&
+        self.preview is None &&
+        list.successor(true) is Some(_) {
+        multi.preload(self, list, group)
       }
+      if remaining <= 0L {
+        if multi.advance(self, group, due) {
+          return
+        }
+        continue
+      }
+    }
+    let samples = match reader {
+      None =>
+        if self.track.live is Some(live) {
+          live.chunk()
+        } else {
+          let index = (first / 960L % 5L).to_int()
+          let skip = (first % 960L).to_int() * 2
+          if skip == 0 {
+            tone[index]
+          } else {
+            tone[index][skip:].to_owned() +
+            tone[(index + 1) % 5][:skip].to_owned()
+          }
+        }
       Some(read) =>
         read(first) catch {
           err => {
@@ -338,10 +454,18 @@ async fn Room::stream(self : Room, source : Source?) -> Unit {
         }
     }
     // Reading a source can yield to a concurrent transport operation.
-    if generation != timeline.generation {
+    if generation != timeline.generation || self.removed || self.measuring {
       continue
     }
-    self.publish(now, due + LEAD_US, samples)
+    if self.playlist is Some(_) {
+      self.blend(first, samples) catch {
+        e => if @async.is_being_cancelled() { raise e }
+      }
+      if generation != timeline.generation || self.removed {
+        continue
+      }
+    }
+    self.publish(now, due + LEAD_US, self.process(samples))
     tick += 1L
     if now + ahead - due >= 20000L && tick % 5L == 0L {
       @async.sleep(1)

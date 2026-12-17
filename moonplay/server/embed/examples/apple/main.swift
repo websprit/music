@@ -2,6 +2,7 @@ import Foundation
 
 let started = DispatchSemaphore(value: 0)
 let stopped = DispatchSemaphore(value: 0)
+let replied = DispatchSemaphore(value: 0)
 let input = CommandLine.arguments.dropFirst().first.map { URL(fileURLWithPath: $0) }
 // The integration test also exercises a 44.1 kHz S16LE stereo memory clip.
 func memorySource(_ file: URL) throws -> MoonplaySender.PCMSource {
@@ -22,7 +23,13 @@ let sender = MoonplaySender(
         fflush(nil)
         started.signal()
     },
-    onError: { error in print(error) }
+    onError: { error in print(error) },
+    onEvent: { json in
+        if json.contains("\"type\":\"reply\"") && json.contains("\"status\":200") &&
+            json.contains("\"default_group_id\":\"default\"") {
+            replied.signal()
+        }
+    }
 )
 DispatchQueue.global(qos: .userInitiated).async {
     // These demonstration credentials are for loopback tests only.
@@ -33,7 +40,9 @@ DispatchQueue.global(qos: .userInitiated).async {
     stopped.signal()
 }
 precondition(started.wait(timeout: .now() + 10) == .success)
-if input != nil { Thread.sleep(forTimeInterval: 4) }
+precondition(sender.submit(#"{"method":"GET","path":"/api/v1/snapshot","id":1}"#))
+precondition(replied.wait(timeout: .now() + 3) == .success)
+if input != nil { Thread.sleep(forTimeInterval: 5.5) }
 sender.stop()
 precondition(stopped.wait(timeout: .now() + 5) == .success)
 print("moonplay Swift lifecycle OK")

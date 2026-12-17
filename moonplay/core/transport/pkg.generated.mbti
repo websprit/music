@@ -2,6 +2,8 @@
 package "moonplay/core/transport"
 
 import {
+  "moonbitlang/async/http",
+  "moonbitlang/async/socket",
   "moonbitlang/async/websocket",
   "moonplay/core",
 }
@@ -9,9 +11,13 @@ import {
 // Values
 pub fn bearer(String) -> String raise
 
+pub fn matches_header(String?, String?) -> Bool
+
 pub fn now_us() -> Int64 raise
 
-pub async fn receive(@websocket.Conn) -> Incoming
+pub fn prioritize_clock(Int32, Bool) -> Bool
+
+pub async fn receive(@websocket.Conn, artwork? : Bool) -> Incoming
 
 // Errors
 
@@ -20,6 +26,21 @@ pub(all) enum Incoming {
   Control(@core.Message)
   Binary(@core.Frame)
 }
+
+pub(all) enum Listener {
+  Http(@http.Server)
+  Tcp(@socket.TcpServer)
+}
+pub fn Listener::addr(Self) -> @socket.Addr
+pub async fn Listener::listen(Self, Int32, async (@http.Request, Peer) -> Unit) -> Unit
+
+pub struct Peer {
+  addr : @socket.Addr
+  http : @http.ServerConnection
+  // private fields
+}
+pub fn Peer::prioritize_audio(Self) -> Bool?
+pub async fn Peer::upgrade(Self, @http.Request) -> @websocket.Conn
 
 // Type aliases
 

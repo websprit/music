@@ -9,6 +9,26 @@ extern "c" fn create(encoder : Bool, bitrate : Int32) -> Handle = "moonplay_opus
 extern "c" fn lookahead(handle : Handle) -> Int32 = "moonplay_opus_lookahead"
 
 ///|
+#borrow(handle)
+extern "c" fn bitrate(handle : Handle, rate : Int32) -> Int32 = "moonplay_opus_bitrate"
+
+///|
+/// Adjust the encoder without resetting its history.
+pub fn Encoder::set_bitrate(self : Encoder, rate : Int32) -> Bool {
+  bitrate(self.handle, rate) == 0
+}
+
+///|
+/// Reconstruct one missing 20 ms packet using the ongoing decoder state.
+pub fn Decoder::conceal(self : Decoder) -> Bytes raise {
+  let output = FixedArray::make(3840, b'\x00')
+  guard process(self.handle, b"", output) == 3840 else {
+    fail("Opus concealment failed")
+  }
+  Bytes::from_array(output)
+}
+
+///|
 #borrow(handle, input, output)
 extern "c" fn process(
   handle : Handle,

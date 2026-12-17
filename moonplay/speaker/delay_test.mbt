@@ -65,7 +65,13 @@ async test "fixed latency and live acoustic calibration advance only the selecte
       }
       let ar = a.wait()
       let br = b.wait()
-      assert_eq(ar.dropped + br.dropped, 0)
+      for (name, stats) in [("calibrated", ar), ("normal", br)] {
+        guard stats.dropped == 0 else {
+          fail(
+            "\{name} dropped \{stats.dropped}, late \{stats.late}, max late \{stats.max_late_us} us, reordered \{stats.out_of_order}, overrun \{stats.queue_overruns}, no clock \{stats.no_clock}, first PTS \{stats.first_pts_us}, last PTS \{stats.last_pts_us}",
+          )
+        }
+      }
       assert_eq(br.last_pts_us - br.first_pts_us, 580000L)
       let mut compared = 0
       let mut total = 0L

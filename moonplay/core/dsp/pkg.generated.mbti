@@ -1,12 +1,38 @@
 // Generated using `moon info`, DON'T EDIT IT
 package "moonplay/core/dsp"
 
+import {
+  "moonbitlang/core/json",
+}
+
 // Values
+pub fn parse_rew(String) -> @json.Json raise
+
 pub fn sinc_bank(Int32, Double) -> Array[Array[Double]]
 
 // Errors
 
 // Types and methods
+#derive(@json.FromJson, @json.ToJson)
+pub struct Loudness {
+  integrated_lufs : Double
+  true_peak_db : Double
+  gain_db : Double
+}
+
+pub struct Meter {
+  // private fields
+}
+pub fn Meter::finish(Self) -> Loudness
+pub fn Meter::new(Int32) -> Self raise
+pub fn Meter::push(Self, ArrayView[Int32]) -> Unit
+
+pub struct Processor {
+  crossfade_ms : Int32
+  // private fields
+}
+pub fn Processor::new(@json.Json, Int32, room_eq? : Bool) -> Self raise
+pub fn Processor::process(Self, Array[Int32], gain_db? : Double) -> Array[Int32]
 
 // Type aliases
 

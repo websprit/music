@@ -14,6 +14,7 @@ public final class HostTest {
     public static void main(String[] args) throws Exception {
         System.load(args[0]);
         CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch replied = new CountDownLatch(1);
         AtomicInteger exit = new AtomicInteger(-1);
         String file = args.length > 1 ? args[1] : null;
         byte[] data = file != null && file.endsWith(".pcm") ?
@@ -31,6 +32,10 @@ public final class HostTest {
             public void onError(String message) {
                 System.err.println(message);
             }
+            public void onEvent(String message) {
+                if (message.contains("\"type\":\"reply\"") && message.contains("\"status\":200") &&
+                    message.contains("\"default_group_id\":\"default\"")) replied.countDown();
+            }
         }, pcm);
         Thread worker = new Thread(() -> {
             // Only the loopback test uses these fixed credentials.
@@ -40,7 +45,9 @@ public final class HostTest {
         worker.start();
         try {
             if (!started.await(10, TimeUnit.SECONDS)) throw new AssertionError("startup timed out");
-            if (file != null) Thread.sleep(4500);
+            if (!sender.submit("{\"method\":\"GET\",\"path\":\"/api/v1/snapshot\",\"id\":1}", null)
+                || !replied.await(3, TimeUnit.SECONDS)) throw new AssertionError("control timed out");
+            if (file != null) Thread.sleep(6000);
         } finally {
             sender.stop();
             worker.join(5000);

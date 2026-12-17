@@ -38,20 +38,22 @@ fn Ramp::next(self : Ramp) -> Double {
 }
 
 ///|
-priv struct Output {
+pub struct Output {
   mut volume : Int32
   mut acoustic_delay_us : Int32
   mut audio_latency_us : Int32
   mut muted : Bool
   mut role : String
   mut dirty : Bool
-  gain : Ramp
-  left : Ramp
-  right : Ramp
+  priv gain : Ramp
+  priv focus : Ramp
+  mut lost : Bool
+  priv left : Ramp
+  priv right : Ramp
 }
 
 ///|
-fn Output::new() -> Output {
+pub fn Output::new() -> Output {
   {
     volume: 100,
     acoustic_delay_us: 0,
@@ -60,13 +62,15 @@ fn Output::new() -> Output {
     role: "stereo",
     dirty: false,
     gain: Ramp::new(1.0),
+    focus: Ramp::new(1.0),
+    lost: false,
     left: Ramp::new(1.0),
     right: Ramp::new(0.0),
   }
 }
 
 ///|
-fn Output::set_role(self : Output, role : String, ramp : Int32) -> Unit {
+pub fn Output::set_role(self : Output, role : String, ramp : Int32) -> Unit {
   let (l, r) = match role {
     "left" => (1.0, 1.0)
     "right" => (0.0, 0.0)
@@ -79,7 +83,7 @@ fn Output::set_role(self : Output, role : String, ramp : Int32) -> Unit {
 }
 
 ///|
-fn Output::command(
+pub fn Output::command(
   self : Output,
   cmd : @core.PlayerCommand,
   rate : Int32,
@@ -104,7 +108,7 @@ fn Output::command(
 }
 
 ///|
-fn read_sample(data : BytesView, start : Int32, width : Int32) -> Int32 {
+pub fn read_sample(data : BytesView, start : Int32, width : Int32) -> Int32 {
   let base = data[start].to_int() | (data[start + 1].to_int() << 8)
   if width == 2 {
     base << 16 >> 16
@@ -114,7 +118,11 @@ fn read_sample(data : BytesView, start : Int32, width : Int32) -> Int32 {
 }
 
 ///|
-fn write_sample(out : @buffer.Buffer, value : Double, width : Int32) -> Unit {
+pub fn write_sample(
+  out : @buffer.Buffer,
+  value : Double,
+  width : Int32,
+) -> Unit {
   let n = value.round().to_int()
   out.write_byte(n.to_byte())
   out.write_byte((n >> 8).to_byte())
@@ -126,12 +134,14 @@ fn write_sample(out : @buffer.Buffer, value : Double, width : Int32) -> Unit {
 ///|
 /// Render just before the sink, so controls affect already buffered audio.
 /// Unity stereo is bit-exact and does not allocate a new audio buffer.
-fn Output::render(
+pub fn Output::render(
   self : Output,
   frame : @core.Frame,
   bits : Int32,
 ) -> @core.Frame {
   if self.gain.remaining == 0 &&
+    self.focus.remaining == 0 &&
+    self.focus.current == 1.0 &&
     self.left.remaining == 0 &&
     self.right.remaining == 0 &&
     self.role == "stereo" &&
@@ -144,7 +154,7 @@ fn Output::render(
   for base = 0; base < data.length(); base = base + 2 * width {
     let l = read_sample(data, base, width).to_double()
     let r = read_sample(data, base + width, width).to_double()
-    let g = self.gain.next()
+    let g = self.gain.next() * self.focus.next()
     write_sample(out, (r + (l - r) * self.left.next()) * g, width)
     write_sample(out, (r + (l - r) * self.right.next()) * g, width)
   }
@@ -154,6 +164,53 @@ fn Output::render(
 ///|
 /// Fixed output latency excludes the ring buffer accounted for by the DAC
 /// queue. Both offsets advance playback without changing the wire PTS.
-fn Output::advance_us(self : Output) -> Int64 {
+pub fn Output::advance_us(self : Output) -> Int64 {
   self.audio_latency_us.to_int64() + self.acoustic_delay_us.to_int64()
+}
+
+///|
+pub fn Output::state(self : Output, playing : Bool) -> @core.Message {
+  let status = if self.lost {
+    "external_source"
+  } else if playing {
+    "synchronized"
+  } else {
+    "synchronizing"
+  }
+  {
+    kind: "client/state",
+    payload: {
+      "available": Json(!self.lost),
+      "player": {
+        "state": Json(status),
+        "volume": Json(self.volume),
+        "channel_role": Json(self.role),
+        "muted": Json(self.muted),
+        "acoustic_delay_us": Json(self.acoustic_delay_us),
+        "audio_latency_us": Json(self.audio_latency_us),
+      },
+    },
+  }
+}
+
+///|
+pub fn Output::set_focus(
+  self : Output,
+  lost : Bool,
+  scale : Double,
+  frames : Int32,
+) -> Unit {
+  self.lost = lost
+  self.focus.set(scale, frames)
+  self.dirty = true
+}
+
+///|
+pub fn Output::set_latency(self : Output, us : Int32) -> Unit {
+  self.audio_latency_us = us
+}
+
+///|
+pub fn Output::mark_sent(self : Output) -> Unit {
+  self.dirty = false
 }

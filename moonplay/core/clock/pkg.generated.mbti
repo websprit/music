@@ -1,0 +1,64 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "moonplay/core/clock"
+
+import {
+  "moonplay/core",
+}
+
+// Values
+pub fn measure(Int64, Int64, Int64, Int64) -> Measurement?
+
+pub fn valid_time(Int64) -> Bool
+
+// Errors
+
+// Types and methods
+pub struct Clock {
+  mut count : Int32
+  mut last : Int64
+  mut offset : Double
+  mut drift : Double
+  mut var_offset : Double
+  mut var_drift : Double
+  mut cross : Double
+  mut use_drift : Bool
+  mut steps : Int32
+}
+pub fn Clock::new() -> Self
+pub fn Clock::server_time(Self, Int64) -> Int64
+pub fn Clock::update(Self, Measurement) -> Bool
+
+pub(all) struct Measurement {
+  offset : Int64
+  rtt : Int64
+  error_bound : Int64
+  received : Int64
+}
+
+pub struct RttGate {
+  window : Array[Int64]
+  mut index : Int32
+  mut rejected : Int32
+  mut best : Measurement?
+}
+pub fn RttGate::accept(Self, Measurement) -> Measurement?
+pub fn RttGate::new() -> Self
+
+pub struct Sync {
+  udp : Clock
+  ws : Clock
+  udp_gate : RttGate
+  ws_gate : RttGate
+  mut udp_samples : Int32
+  mut ws_samples : Int32
+  mut pending_t1 : Int64?
+}
+pub fn Sync::begin_ws(Self, Int64) -> @core.Message
+pub fn Sync::current(Self, Int64) -> Clock?
+pub fn Sync::new() -> Self
+pub fn Sync::on_time(Self, @core.Message, Int64) -> Unit raise
+pub fn Sync::on_udp(Self, @core.SyncPacket, @core.SyncPacket, Int64) -> Bool
+
+// Type aliases
+
+// Traits

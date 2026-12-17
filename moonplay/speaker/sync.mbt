@@ -1,64 +1,24 @@
 ///|
-/// Keep WS and UDP estimates independent. Switching transports must not turn
-/// a difference in queueing delay into a sudden change in measured drift.
-priv struct Sync {
-  udp : Clock
-  ws : Clock
-  udp_gate : RttGate
-  ws_gate : RttGate
-  mut udp_samples : Int32
-  mut ws_samples : Int32
-  mut pending_t1 : Int64?
+using @clock {type Sync}
+
+///|
+priv enum ClockSocket {
+  Connected(@socket.UdpClient)
+  Bound(@socket.UdpServer, @socket.Addr)
 }
 
 ///|
-fn Sync::new() -> Sync {
-  {
-    udp: Clock::new(),
-    ws: Clock::new(),
-    udp_gate: RttGate::new(),
-    ws_gate: RttGate::new(),
-    udp_samples: 0,
-    ws_samples: 0,
-    pending_t1: None,
+fn ClockSocket::close(self : ClockSocket) -> Unit {
+  match self {
+    Connected(socket) => socket.close()
+    Bound(socket, _) => socket.close()
   }
 }
 
 ///|
-fn Sync::current(self : Sync, now : Int64) -> Clock? {
-  if self.udp.count > 0 && now - self.udp.last <= 1500000L {
-    Some(self.udp)
-  } else if self.ws.count > 0 && now - self.ws.last <= 3000000L {
-    Some(self.ws)
-  } else {
-    None
-  }
-}
-
-///|
-fn Sync::on_time(self : Sync, msg : @core.Message, t4 : Int64) -> Unit raise {
-  let t1 = msg.time("client_transmitted")
-  if self.pending_t1 != Some(t1) {
-    return
-  }
-  self.pending_t1 = None
-  if measure(
-      t1,
-      msg.time("server_received"),
-      msg.time("server_transmitted"),
-      t4,
-    )
-    is Some(sample) &&
-    self.ws_gate.accept(sample) is Some(best) &&
-    self.ws.update(best) {
-    self.ws_samples += 1
-  }
-}
-
-///|
-async fn Sync::probe(
-  self : Sync,
-  socket : @socket.UdpClient,
+async fn probe_clock(
+  sync : Sync,
+  socket : ClockSocket,
   hash : UInt32,
   seq : UInt32,
 ) -> Unit {
@@ -71,41 +31,62 @@ async fn Sync::probe(
     t2_us: 0L,
     t3_us: 0L,
   }
-  socket.send(req.encode())
+  match socket {
+    Connected(client) => client.send(req.encode())
+    Bound(server, dest) => server.sendto(req.encode(), dest)
+  }
   for ;; {
-    let n = socket.recv(buf)
+    let n = match socket {
+      Connected(client) => client.recv(buf)
+      Bound(server, dest) => {
+        let (n, addr) = server.recvfrom(buf)
+        if addr.to_string() != dest.to_string() {
+          continue
+        }
+        n
+      }
+    }
     let now = @transport.now_us()
     let reply = @core.SyncPacket::decode(Bytes::from_array(buf[:n])) catch {
       _ => continue
     }
-    if !reply.is_response() ||
-      reply.device_hash != hash ||
-      reply.seq != seq ||
-      reply.t1_us != req.t1_us {
-      continue
+    if sync.on_udp(req, reply, now) {
+      break
     }
-    if measure(req.t1_us, reply.t2_us, reply.t3_us, now) is Some(sample) &&
-      self.udp_gate.accept(sample) is Some(best) &&
-      self.udp.update(best) {
-      self.udp_samples += 1
-    }
-    break
   }
 }
 
 ///|
-async fn Sync::udp_loop(
-  self : Sync,
+async fn udp_loop(
+  sync : Sync,
   address : @socket.Addr,
   hash : UInt32,
+  local_ip : String?,
 ) -> Unit {
-  let socket = @socket.UdpClient(address)
+  // A reverse connection can target a secondary address. Send the clock
+  // request from that same interface or it will fail the peer identity check.
+  let socket : ClockSocket = if local_ip is Some(ip) {
+    let bind = if ip.contains(":") && !ip.has_prefix("[") {
+      "[" + ip + "]"
+    } else {
+      ip
+    }
+    let server = @socket.UdpServer(@socket.Addr::parse(bind + ":0"))
+    ignore(@transport.prioritize_clock(server.fd(), address.is_ipv6()))
+    Bound(server, address)
+  } else {
+    let client = @socket.UdpClient(address)
+    ignore(@transport.prioritize_clock(client.fd(), address.is_ipv6()))
+    Connected(client)
+  }
   defer socket.close()
   let mut seq = 0U
   for ;; {
     seq += 1U
     // ICMP errors and probe timeouts do not interrupt WS playback.
-    ignore(@async.with_timeout_opt(150, () => self.probe(socket, hash, seq))) catch {
+    ignore(
+      @async.with_timeout_opt(150, () => probe_clock(sync, socket, hash, seq)),
+    ) catch {
       err => if @async.is_being_cancelled() { raise err }
     }
     @async.sleep(if seq < 8U { 20 } else { 500 })

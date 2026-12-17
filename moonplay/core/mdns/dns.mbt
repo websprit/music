@@ -4,7 +4,10 @@
 const SERVICE : String = "_moonplay-server._tcp.local"
 
 ///|
-const MAX_PACKET : Int32 = 4096
+const SPEAKER_SERVICE : String = "_moonplay-speaker._tcp.local"
+
+///|
+pub const MAX_PACKET : Int32 = 4096
 
 ///|
 priv struct Cursor {
@@ -86,9 +89,9 @@ fn dns_name(name : String) -> Bytes {
 }
 
 ///|
-fn query() -> Bytes {
+pub fn query(speaker~ : Bool = false) -> Bytes {
   b"\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00" +
-  dns_name(SERVICE) +
+  dns_name(if speaker { SPEAKER_SERVICE } else { SERVICE }) +
   b"\x00\x0c\x80\x01"
 }
 

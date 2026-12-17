@@ -10,15 +10,23 @@ import {
 // Errors
 
 // Types and methods
+pub(all) enum Observation {
+  Unavailable
+  Estimated
+  Timestamped(age_us~ : Int32)
+}
+
 pub struct Sink {
   // private fields
 }
 pub fn Sink::clear(Self) -> Unit raise
 pub fn Sink::close(Self) -> Unit
 pub async fn Sink::drain(Self) -> Unit
-pub fn Sink::open(String, @core.AudioFormat) -> Self raise
+pub fn Sink::observation(Self) -> Observation
+pub fn Sink::open(String, @core.AudioFormat, s32? : Bool) -> Self raise
 pub fn Sink::queued_frames(Self) -> Int32?
 pub fn Sink::recoveries(Self) -> Int32
+pub fn Sink::switch_device(Self, String) -> Unit raise
 pub async fn Sink::write(Self, BytesView) -> Unit
 
 // Type aliases

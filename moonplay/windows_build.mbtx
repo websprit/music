@@ -103,18 +103,52 @@ async fn windows_c(stage : String, home : String) -> String {
 /// only, use Clang's MS extensions on copies of the six guarded sources.
 /// Fail if their assumptions change. Leave the installed files untouched.
 async fn clang_source(source : String, out : String) -> String {
-  if !["/fs.c", "/thread_pool.c", "/event_bus.c"].any(s => source.has_suffix(s)) {
+  let checked = ["/fs.c", "/thread_pool.c", "/event_bus.c"].any(s => {
+    source.has_suffix(s)
+  })
+  let temp_path = source.has_suffix("/lib/runtime/fs.c") ||
+    source.has_suffix("/async/src/fs/stub.c")
+  let iocp = source.has_suffix("/io_windows.c")
+  if !checked && !temp_path && !iocp {
     return source
   }
   let guard_text = "#ifndef _MSC_VER\n#error \"Currently only MSVC is supported on Windows\"\n#endif"
-  let content = @fs.read_file(source).text()
-  guard content.split(guard_text).count() == 2 else {
-    fail("review MSVC guard in " + source)
+  let mut content = @fs.read_file(source).text()
+  if checked {
+    guard content.split(guard_text).count() == 2 else {
+      fail("review MSVC guard in " + source)
+    }
+    content = content.replace(
+      old=guard_text,
+      new="/* Experimental Clang build. */",
+    )
   }
-  @fs.write_file(
-    out,
-    content.replace(old=guard_text, new="/* Experimental Clang build. */"),
-  )
+  if temp_path {
+    // Select the portable branch only for this call. Other file APIs,
+    // including FileRenameInfoEx, still need Windows 10 SDK declarations.
+    let branch = "#if _WIN32_WINNT >= 0x0A00\n  DWORD len = GetTempPath2W"
+    guard content.split(branch).count() == 2 &&
+      content.contains("GetTempPathW(MAX_PATH + 1, buffer)") else {
+      fail("review temporary directory handling in " + source)
+    }
+    content = content.replace(
+      old=branch,
+      new="#if 0\n  DWORD len = GetTempPath2W",
+    )
+  }
+  if iocp {
+    // Overlapped IO can report cancellation before its completion packet
+    // is dequeued. Keep the operation alive for the pending notification.
+    let cancel = "int32_t result = CancelIoEx(handle, overlapped);"
+    guard content.split(cancel).count() == 2 else {
+      fail("review IOCP cancellation in " + source)
+    }
+    content = content.replace(
+      old=cancel,
+      new=cancel + "\n  if (result) return 1;",
+    )
+  }
+  @fs.write_file(out, content)
   out
 }
 
@@ -141,6 +175,7 @@ async fn main {
   let generated = windows_c(stage, home)
   let sources = [
     generated, "server/embed/bridge.c", "core/opus/opus.c", "core/transport/clock.c",
+    "core/transport/qos.c",
   ]
   for
     name in [
@@ -175,6 +210,12 @@ async fn main {
   let base = [
     "cc", "-target", "x86_64-windows-gnu", "-D_WIN32_WINNT=0x0a00", "-O1",
   ]
+  let opus = @env.get_env_var("MOONPLAY_OPUS_SOURCE")
+  if opus is Some(_) {
+    let cmd = ["run", "--target", "native", "opus_build.mbtx", "--", stage, zig]
+    cmd.append(base)
+    @shell.Cmd("moon", cmd).run()
+  }
   let jobs : Array[async () -> String] = []
   for i, src in sources {
     jobs.push(() => {
@@ -182,6 +223,9 @@ async fn main {
       let source = clang_source(src, name + ".c")
       let obj = name + ".o"
       let args = base.copy()
+      if opus is Some(_) && src == "core/opus/opus.c" {
+        args.push("-DMOONPLAY_STATIC_OPUS_ENCODER")
+      }
       // Mingw headers in this Zig release lack SO_REUSE_MULTICASTPORT.
       args.append([
         "-std=gnu11",
@@ -204,6 +248,11 @@ async fn main {
     })
   }
   let objs = @async.all(jobs, max_concurrent=6)
+  for name in @fs.readdir(stage) {
+    if name.has_prefix("opus-") && name.has_suffix(".o") {
+      objs.push(stage + "/" + name)
+    }
+  }
   let archive = stage + "/libmoonplay_server.a"
   let pack = ["ar", "rcs", archive]
   pack.append(objs)
@@ -267,6 +316,11 @@ async fn main {
   @shell.Cmd(zig, app).run()
   let dir = "_build/windows"
   @fs.mkdir(dir, recursive=true, allow_exist=true)
+  if opus is Some(root) {
+    @fs.write_file(dir + "/OPUS-COPYING", @fs.read_file(root + "/COPYING"))
+  } else {
+    @fs.remove(dir + "/OPUS-COPYING", allow_missing=true)
+  }
   @shell.Cmd("cp", [
     exe,
     archive,

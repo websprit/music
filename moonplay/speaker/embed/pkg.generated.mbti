@@ -1,0 +1,15 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "moonplay/speaker/embed"
+
+// Values
+pub fn receiver_main(Host) -> Int32
+
+// Errors
+
+// Types and methods
+#external
+pub type Host
+
+// Type aliases
+
+// Traits

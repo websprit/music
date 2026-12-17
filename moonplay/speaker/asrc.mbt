@@ -57,7 +57,7 @@ fn Asrc::process(
 ) -> Bytes {
   let samples = self.samples
   for i in 0..<(pcm.length() / width) {
-    samples.push(read_sample(pcm, i * width, width))
+    samples.push(@render.read_sample(pcm, i * width, width))
   }
   let frames = samples.length() / 2
   let step = ((1.0 + ppm.clamp(min=-500.0, max=500.0) / 1000000.0) *

@@ -9,6 +9,7 @@ package "moonplay/core/opus"
 pub struct Decoder {
   // private fields
 }
+pub fn Decoder::conceal(Self) -> Bytes raise
 pub fn Decoder::decode(Self, BytesView) -> Bytes raise
 pub fn Decoder::new() -> Self?
 
@@ -18,6 +19,7 @@ pub struct Encoder {
 }
 pub fn Encoder::encode(Self, Bytes) -> Bytes raise
 pub fn Encoder::new(bitrate? : Int32) -> Self?
+pub fn Encoder::set_bitrate(Self, Int32) -> Bool
 
 // Type aliases
 

@@ -1,0 +1,29 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "moonplay/speaker/portaudio"
+
+import {
+  "moonbitlang/core/json",
+  "moonplay/core",
+}
+
+// Values
+pub fn devices() -> Array[@json.Json] raise
+
+// Errors
+
+// Types and methods
+pub struct Sink {
+  // private fields
+}
+pub fn Sink::clear(Self) -> Unit raise
+pub fn Sink::close(Self) -> Unit
+pub async fn Sink::drain(Self) -> Unit
+pub fn Sink::open(@core.AudioFormat, index? : Int32) -> Self raise
+pub fn Sink::queued_frames(Self) -> Int32?
+pub fn Sink::switch_device(Self, Int32) -> Unit raise
+pub fn Sink::underruns(Self) -> Int32
+pub async fn Sink::write(Self, BytesView) -> Unit
+
+// Type aliases
+
+// Traits

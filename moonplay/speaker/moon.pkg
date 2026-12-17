@@ -1,12 +1,17 @@
 import {
   "moonplay/core",
+  "moonplay/core/clock",
+  "moonplay/core/render",
   "moonplay/core/opus",
   "moonplay/core/flac",
   "moonplay/core/dsp",
   "moonplay/core/transport",
+  "moonplay/core/discovery",
+  "moonbitlang/core/encoding/utf8",
   "moonbitlang/async",
   "moonbitlang/async/aqueue",
   "moonbitlang/async/cond_var",
+  "moonbitlang/async/fs",
   "moonbitlang/async/io",
   "moonbitlang/async/os_error",
   "moonbitlang/async/socket",
@@ -17,6 +22,9 @@ import {
 
 import {
   "moonplay/server",
+  "moonbitlang/core/encoding/base64",
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/buffer",
   "moonplay/core/transport",
   "moonplay/core/flac",
   "moonbitlang/async/shell",

@@ -37,13 +37,20 @@ fn parse_hello(
       "supported_roles": Array(roles),
       ..
     } &&
-    !id.is_empty() &&
+    validated_id(id) == id &&
     !name.is_empty() &&
-    @utf8.encode(id).length() <= 256 &&
     @utf8.encode(name).length() <= 256 &&
     roles.length() <= 20 &&
-    roles.contains("player@v1") else {
-    fail("expected client/hello with player@v1")
+    !roles.is_empty() else {
+    fail("expected client/hello")
+  }
+  if !roles.contains("player@v1") {
+    return {
+      id,
+      name,
+      capacity: 0,
+      format: { codec: "pcm", sample_rate: 48000, bit_depth: 16, channels: 2, },
+    }
   }
   let support = message.payload.get_or_default(
     "player@v1_support",
@@ -73,8 +80,16 @@ fn parse_hello(
       return { id, name, capacity, format, }
     }
     let pcm : @core.AudioFormat = { ..format, codec: "pcm", }
-    if format.codec is ("pcm" | "flac") && pcm.is_playable() {
-      let bytes = format.sample_rate / 50 * 2 * (format.bit_depth / 8) +
+    if (format.codec is ("pcm" | "flac") && pcm.is_playable()) ||
+      (
+        format.is_pcm() &&
+        @core.playback_rates().contains(format.sample_rate) &&
+        format.bit_depth is (16 | 24)
+      ) {
+      let bytes = format.sample_rate /
+        50 *
+        format.channels *
+        (format.bit_depth / 8) +
         9 +
         (if format.codec == "flac" { 18 } else { 0 })
       if capacity != 0 && capacity < 2 * bytes {
@@ -125,7 +140,7 @@ fn start_message(
   let player : Map[String, Json] = {
     "codec": Json(format.codec),
     "sample_rate": Json(format.sample_rate),
-    "channels": 2,
+    "channels": Json(format.channels),
     "bit_depth": Json(format.bit_depth),
     "channel_role": Json(role),
   }
@@ -143,6 +158,8 @@ fn Room::group_message(self : Room) -> @core.Message {
     payload: {
       "group_id": Json(self.id),
       "group_name": Json(self.name),
+      "current_metadata": self.track.metadata,
+      "calibrating": Json(self.measuring),
       "playback_state": Json(self.timeline.state.label()),
     },
   }

@@ -7,12 +7,14 @@
 #include <signal.h>
 #endif
 #include "moonplay_server.h"
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 
 typedef struct {
     moonplay_server_options *options;
-    int starts, errors, ticks, reads, grace, stream, invalid;
+    int starts, errors, ticks, reads, grace, stream, invalid, replies, events, sent;
+    char stream_id[32];
 } App;
 
 static int32_t read_pcm(void *context, int64_t first, int32_t count, uint8_t *dst, int32_t size) {
@@ -46,7 +48,65 @@ static void ready(void *context, int32_t port, int32_t udp_port) {
 
 static int32_t should_stop(void *context) {
     App *app = context;
+    if (app->stream == 2)
+        return app->invalid || app->replies == 5 || ++app->ticks > 250;
     return !app->stream || (app->reads >= 40 && ++app->grace >= 40) || ++app->ticks > 600;
+}
+
+/* Exercise the local host protocol without an HTTP client. Real applications
+ * should use a JSON parser. These checks apply to this fixed fixture only. */
+static int32_t poll_request(void *context, uint8_t *dst, int32_t capacity) {
+    App *app = context;
+    if (app->replies != app->sent || app->sent >= 5)
+        return 0;
+    const char *group = "/api/v1/groups/default";
+    int n;
+    switch (++app->sent) {
+    case 1:
+        n = snprintf((char *)dst, capacity,
+            "{\"id\":1,\"method\":\"PATCH\",\"path\":\"%s\",\"body\":{\"source\":"
+            "{\"kind\":\"pcm\",\"uri\":\"live\",\"channels\":1}}}", group);
+        break;
+    case 2:
+        n = snprintf((char *)dst, capacity,
+            "{\"id\":2,\"method\":\"POST\",\"path\":\"%s/pcm/push\",\"stream_id\":\"%s\"}\n",
+            group, app->stream_id);
+        if (n < 1 || n > capacity - 1920)
+            return -1;
+        memset(dst + n, 0x13, 1920);
+        return n + 1920;
+    case 3:
+    case 4:
+        n = snprintf((char *)dst, capacity,
+            "{\"id\":%d,\"method\":\"POST\",\"path\":\"%s/control\","
+            "\"body\":{\"command\":\"%s\",\"stream_id\":\"%s\"}}",
+            app->sent, group, app->sent == 3 ? "flush" : "end", app->stream_id);
+        break;
+    default:
+        n = snprintf((char *)dst, capacity,
+            "{\"id\":5,\"method\":\"GET\",\"path\":\"/api/v1/snapshot\"}");
+    }
+    return n > 0 && n < capacity ? n : -1;
+}
+
+static void event(void *context, const char *json) {
+    App *app = context;
+    if (strncmp(json, "{\"type\":\"reply\"", 15) != 0) {
+        app->events++;
+        return;
+    }
+    ++app->replies;
+    if (!strstr(json, "\"status\":200"))
+        app->invalid = 1;
+    if (app->replies == 1) {
+        const char *id = strstr(json, "\"stream_id\":\"");
+        if (!id || sscanf(id, "\"stream_id\":\"%31[0-9]", app->stream_id) != 1)
+            app->invalid = 1;
+    }
+    if (app->replies == 2 && !strstr(json, "\"buffered_frames\":960"))
+        app->invalid = 1;
+    if (app->replies == 5 && !strstr(json, "\"finished\":true"))
+        app->invalid = 1;
 }
 
 static void on_error(void *context, const char *message) {
@@ -77,6 +137,17 @@ int main(int argc, char **argv) {
     if (moonplay_server_run(&options) != MOONPLAY_INVALID_OPTIONS)
         return 1;
     options.should_stop = should_stop;
+    if (argc > 1 && !strcmp(argv[1], "--local")) {
+        app.stream = 2;
+        options.pcm = NULL;
+        options.poll = poll_request;
+        options.on_event = event;
+        if (moonplay_server_run(&options) || app.errors || app.invalid ||
+            app.events < 3 || app.replies != 5)
+            return 11;
+        puts("moonplay in-process live PCM, flush, end and events OK");
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "--stream")) {
         app.stream = 1;
         if (moonplay_server_run(&options) != MOONPLAY_OK)
@@ -108,6 +179,9 @@ int main(int argc, char **argv) {
         return 8;
     options.name = "Example";
     for (int i = 0; i < 20; i++) {
+        options.struct_size = i % 3 == 0 ? offsetof(moonplay_server_options, library_root) :
+                              i % 3 == 1 ? offsetof(moonplay_server_options, identity_path) :
+                                           sizeof(options);
         if (moonplay_server_run(&options) != MOONPLAY_OK)
             return 4;
     }

@@ -1,0 +1,66 @@
+----
+import {
+  "moonbitlang/async",
+  "moonbitlang/async/fs",
+  "moonbitlang/async/shell",
+  "moonbitlang/core/env",
+}
+----
+
+///|
+/// Optional libopus build for the SDKs. Use the upstream portable float
+/// source lists, without running any scripts from the supplied source tree.
+/// The platform packager provides its compiler, sysroot and target flags.
+async fn main {
+  let args = @env.args()
+  guard args.length() >= 3 &&
+    @env.get_env_var("MOONPLAY_OPUS_SOURCE") is Some(path) else {
+    fail("use this helper through mobile_build.mbtx or windows_build.mbtx")
+  }
+  let root = @fs.realpath(path)
+  let stage = args[1]
+  let flags = args[3:].to_owned()
+  flags.append([
+    "-std=gnu11", "-O2", "-fPIC", "-fvisibility=hidden", "-ffunction-sections", "-fdata-sections",
+    "-DOPUS_BUILD", "-DUSE_ALLOCA", "-DHAVE_LRINT", "-DHAVE_LRINTF", "-DHAVE_STDINT_H",
+    "-DHAVE_INTTYPES_H",
+  ])
+  for dir in ["", "/include", "/src", "/celt", "/silk", "/silk/float"] {
+    flags.push("-I" + root + dir)
+  }
+  let tasks : Array[async () -> Unit] = []
+  for component in ["celt", "silk", "opus"] {
+    let file = @fs.read_file(root + "/" + component + "_sources.mk").text()
+    let mut active = false
+    for line in file.split("\n") {
+      if line.split_once("=") is Some((group, _)) {
+        active = group.trim()
+          is ("CELT_SOURCES"
+          | "SILK_SOURCES"
+          | "SILK_SOURCES_FLOAT"
+          | "OPUS_SOURCES"
+          | "OPUS_SOURCES_FLOAT")
+        continue
+      }
+      let source = line.trim().trim_end(chars="\\ ").to_owned()
+      if !active || source.is_empty() {
+        continue
+      }
+      let folder = if component == "opus" { "src" } else { component }
+      guard source.has_prefix(folder + "/") &&
+        source.has_suffix(".c") &&
+        !source.contains("..") else {
+        fail("unexpected source in upstream file list: \{source}")
+      }
+      let name = stage + "/opus-" + tasks.length().to_string() + ".o"
+      tasks.push(() => {
+        let cmd = flags.copy()
+        cmd.append(["-c", root + "/" + source, "-o", name])
+        @shell.Cmd(args[2], cmd).run()
+      })
+    }
+  }
+  guard tasks.length() >= 100 else { fail("incomplete libopus source list") }
+  ignore(@async.all(tasks, max_concurrent=6))
+  println("Compiled \{tasks.length()} portable libopus sources")
+}

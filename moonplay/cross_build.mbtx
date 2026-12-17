@@ -19,6 +19,8 @@ async fn main {
   let target = args[1]
   if target == "rk3308" {
     build(target, "speaker")
+    build(target, "receiver")
+    build(target, "speaker/relay")
   } else {
     build(target, "server")
     build(target, "speaker")
@@ -53,7 +55,11 @@ async fn build(target : String, component : String) -> Unit {
     "native",
     "--release",
     "--deny-warn",
-    component + "/cmd",
+    if component == "receiver" {
+      "speaker/embed"
+    } else {
+      component + "/cmd"
+    },
   ]).run()
   @fs.mkdir("_build/linux", recursive=true, allow_exist=true)
   let archive = if target == "rk3308" {
@@ -83,7 +89,9 @@ async fn build(target : String, component : String) -> Unit {
     let absolute = @fs.realpath(path)
     command.append(["-v", absolute + ":/opt/moonplay-opus.a:ro"])
   }
-  command.append(["-w", "/src", image, cc, "-O1"])
+  command.append(["-w", "/src", image])
+  let container = command.copy()
+  command.append([cc, "-O1"])
   if target == "rk3308" {
     command.append(["-mno-unaligned-access", "-I/src/speaker/rk3308/include"])
   }
@@ -94,12 +102,20 @@ async fn build(target : String, component : String) -> Unit {
     "-ffp-contract=off",
     "-fno-strict-aliasing",
     "-I/mb/include",
-    "_build/native/release/build/\{component}/cmd/cmd.c",
+    if component == "receiver" {
+      "_build/native/release/build/speaker/embed/embed.c"
+    } else {
+      "_build/native/release/build/\{component}/cmd/cmd.c"
+    },
     "core/opus/opus.c",
     "core/transport/clock.c",
+    "core/transport/qos.c",
   ])
   if component == "speaker" {
     command.push("speaker/alsa/alsa.c")
+    command.push("speaker/portaudio/portaudio.c")
+  } else if component == "receiver" {
+    command.push("speaker/embed/bridge.c")
   }
   // moonbitlang/async 0.22.11, Linux epoll and inotify implementations.
   for
@@ -120,19 +136,59 @@ async fn build(target : String, component : String) -> Unit {
     ] {
     command.push("/mb/runtime/\{name}.c")
   }
-  if component == "server" {
+  if component == "server" ||
+    (component == "speaker/relay" && target != "rk3308") {
     // Ship the encoder with this optional Linux executable.
     command.append([
       "-DMOONPLAY_STATIC_OPUS_ENCODER", "-Wl,-Bstatic", "-lopus", "-Wl,-Bdynamic",
     ])
   }
   let suffix = if archive is Some(_) {
-    command.append(["-DMOONPLAY_STATIC_OPUS_DECODER", "/opt/moonplay-opus.a"])
+    command.append([
+      if component == "speaker/relay" {
+        "-DMOONPLAY_STATIC_OPUS_ENCODER"
+      } else {
+        "-DMOONPLAY_STATIC_OPUS_DECODER"
+      },
+      "/opt/moonplay-opus.a",
+    ])
     "-opus"
   } else {
     ""
   }
-  let output = "\{component}-\{target}\{suffix}"
+  let label = if component == "speaker/relay" { "relay" } else { component }
+  let output = "\{label}-\{target}\{suffix}"
+  if component == "receiver" {
+    let obj = "/out/\{output}.o"
+    let archive = "/out/libmoonplay_speaker\{suffix}.a"
+    command.append([
+      "-fPIC", "-nostdlib", "-r", "-Wl,--gc-sections,-u,moonplay_speaker_run", "-o",
+      obj,
+    ])
+    @shell.Cmd("docker", command).run()
+    @shell.Cmd(
+      "docker",
+      container + ["arm-buildroot-linux-gnueabihf-ar", "rcs", archive, obj],
+    ).run()
+    @shell.Cmd(
+      "docker",
+      container +
+      [
+        cc,
+        "-std=c11",
+        "-Ispeaker/embed/include",
+        "speaker/embed/examples/host.c",
+        archive,
+        "-pthread",
+        "-lm",
+        "-ldl",
+        "-o",
+        "/out/" + output,
+      ],
+    ).run()
+    println("Linked C host _build/linux/" + output)
+    return
+  }
   command.append([
     "-Wl,--gc-sections",
     "-lm",
@@ -143,4 +199,24 @@ async fn build(target : String, component : String) -> Unit {
   ])
   @shell.Cmd("docker", command).run()
   println("Built _build/linux/" + output)
+  if target == "rk3308" && archive is None && component == "speaker" {
+    @shell.Cmd(
+      "docker",
+      container +
+      [
+        cc, "-O1", "-ffunction-sections", "-fdata-sections", "-Ispeaker/rk3308/include",
+        "-I/mb/include", "speaker/alsa/tests/recovery.c", "-Wl,--gc-sections", "-o",
+        "/out/alsa-recovery",
+      ],
+    ).run()
+    @shell.Cmd(
+      "docker",
+      container +
+      [
+        "qemu-arm", "-L", "/opt/rk3308-sdk/arm-buildroot-linux-gnueabihf/sysroot",
+        "/out/alsa-recovery",
+      ],
+    ).run()
+    println("ALSA write and recovery tests passed on armhf")
+  }
 }

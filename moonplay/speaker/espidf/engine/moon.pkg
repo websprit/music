@@ -1,0 +1,21 @@
+import {
+  "moonplay/core",
+  "moonplay/core/render",
+  "moonplay/core/clock",
+  "moonplay/core/dsp",
+  "moonplay/core/mdns",
+  "moonplay/core/flac",
+  "moonplay/core/opus",
+  "moonbitlang/core/json",
+  "moonbitlang/core/buffer",
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/queue",
+}
+
+supported_targets = "native"
+
+options(
+  "native-stub": [ "io.c" ],
+)
+
+pkgtype(kind: "foreign_library")

@@ -13,6 +13,7 @@ async test "a completed session sends client/goodbye shutdown before WebSocket C
           http.addr.port(),
           client_id="done",
           limit=0,
+          continuous=false,
           on_pcm=(_, _) => fail("unexpected PCM"),
         )
       })

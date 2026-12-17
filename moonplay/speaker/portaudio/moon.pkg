@@ -1,0 +1,11 @@
+import {
+  "moonplay/core",
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/async",
+}
+
+options(
+  "native-stub": [ "portaudio.c" ],
+)
+
+supported_targets = "native"

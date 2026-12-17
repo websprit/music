@@ -16,9 +16,10 @@ async fn copy_sources(src : String, dst : String) -> Unit {
     match @fs.kind(from, follow_symlink=false) {
       Directory => copy_sources(from, to)
       Regular =>
-        if ["moon.pkg", "module.modulemap", "AndroidManifest.xml"].contains(
-            name,
-          ) ||
+        if [
+            "moon.pkg", "module.modulemap", "AndroidManifest.xml", "CMakeLists.txt",
+            "sdkconfig.defaults",
+          ].contains(name) ||
           [
             ".mbt", ".mbti", ".swift", ".java", ".c", ".h", ".def", ".pro", ".md",
           ].any(ext => name.has_suffix(ext)) {
@@ -50,15 +51,25 @@ async fn main {
   }
   @fs.mkdir(root + "/_build/mobile", recursive=true)
   @fs.mkdir(root + "/_build/windows")
+  if @env.get_env_var("MOONPLAY_PACK_ARM") == Some("1") {
+    let path = "/_build/linux/libmoonplay_speaker.a"
+    let archive = @fs.read_file("." + path)
+    guard archive.binary()[:8] == b"!<arch>\n" else {
+      fail("invalid speaker archive")
+    }
+    @fs.mkdir(root + "/_build/linux")
+    @fs.write_file(root + path, archive)
+  }
   @fs.mkdir(third)
   for dir in ["core", "server", "speaker"] {
     copy_sources(dir, root + "/" + dir)
   }
   for
     file in [
-      "moon.mod", "README.md", "MIGRATION.md", "LICENSE", ".gitignore", "app_test.mbtx",
-      "sdk_pack.mbtx", "host_test.mbtx", "interop.mbtx", "cross_build.mbtx", "cross_test.mbtx",
-      "mobile_build.mbtx", "windows_build.mbtx",
+      "moon.mod", "README.md", "MIGRATION.md", "API.md", "VERIFICATION.md", "LICENSE",
+      ".gitignore", "app_test.mbtx", "sdk_pack.mbtx", "host_test.mbtx", "interop.mbtx",
+      "cross_build.mbtx", "cross_test.mbtx", "mobile_build.mbtx", "windows_build.mbtx",
+      "opus_build.mbtx", "parity_test.mbtx", "playback_test.mbtx", "board_test.mbtx",
     ] {
     @fs.write_file(root + "/" + file, @fs.read_file(file))
   }
@@ -72,6 +83,20 @@ async fn main {
     ]).run()
   }
   @shell.Cmd("cmp", [header, windows + "moonplay_server.h"]).run()
+  for platform in ["macos", "ios", "ios-sim", "android", "windows"] {
+    let folder = if platform == "windows" {
+      windows
+    } else {
+      "_build/mobile/" + platform + "/"
+    }
+    let notice = folder + "OPUS-COPYING"
+    if @fs.exists(notice) {
+      @fs.write_file(
+        third + "Opus-" + platform + "-COPYING",
+        @fs.read_file(notice),
+      )
+    }
+  }
   @shell.Cmd("unzip", ["-tq", android]).run()
   @shell.Cmd("cp", ["-R", apple, android, root + "/_build/mobile"]).run()
   @shell.Cmd("cp", [
@@ -103,9 +128,9 @@ async fn main {
       #|and C++ client (6f5da13). See LICENSE and MIGRATION.md.
       #|Copyright 2026 Contributors to the original C++ client (revision 6f5da13)
       #|
-      #|MoonBit runtime, core and async
+      #|MoonBit runtime, core, async and moonbitlang/x (Apache-2.0)
       #|Copyright 2025-2026 International Digital Economy Academy
-      #|See THIRD_PARTY for MoonBit and MinGW-w64 licenses and notices.
+      #|See THIRD_PARTY for MoonBit, optional libopus and MinGW-w64 notices.
       #|
     ),
   )

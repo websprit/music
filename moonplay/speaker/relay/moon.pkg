@@ -1,0 +1,14 @@
+import {
+  "moonplay/server",
+  "moonbitlang/async",
+  "moonbitlang/async/aqueue",
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/queue",
+}
+
+import {
+  "moonplay/speaker",
+  "moonbitlang/async",
+} for "test"
+
+supported_targets = "native"

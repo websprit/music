@@ -3,6 +3,7 @@ import {
   "moonplay/core/discovery",
   "moonplay/speaker",
   "moonplay/speaker/alsa",
+  "moonplay/speaker/portaudio",
   "moonbitlang/async",
   "moonbitlang/async/fs",
   "moonbitlang/async/process",

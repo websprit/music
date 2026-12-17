@@ -39,7 +39,7 @@ test "live header, constant stereo and empty/short input" {
 ///|
 test "all stereo rates and sample depths preserve noise and extreme sample values" {
   let mut seed = 23U
-  for rate in [44100, 48000, 88200, 96000, 192000] {
+  for rate in @core.playback_rates() {
     for bits in [16, 24] {
       let enc = stream(rate, bits)
       let size = rate / 50 * 2 * (bits / 8)

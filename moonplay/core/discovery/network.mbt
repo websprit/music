@@ -1,4 +1,7 @@
 ///|
+pub using @mdns {type Endpoint}
+
+///|
 fn group_addr() -> @socket.Addr {
   @socket.Addr::new(0xe00000fbU, 5353)
 }
@@ -10,10 +13,19 @@ pub async fn respond(
   addr : @socket.Addr,
   name : String,
   bearer~ : Bool,
+  speaker~ : Bool = false,
   server_id~ : String = "moonplay-local",
   on_ready~ : () -> Unit raise = () => (),
 ) -> Unit {
-  let service = Service::new(name, addr, bearer, server_id~)
+  guard !addr.is_ipv6() else { fail("expected IPv4") }
+  let service = @mdns.Service::new(
+    name,
+    addr.ip(),
+    addr.port(),
+    bearer,
+    server_id~,
+    speaker~,
+  )
   let group = group_addr()
   let listener = @socket.UdpServer::multicast(group, interface_addr=addr)
   defer listener.close()
@@ -25,15 +37,13 @@ pub async fn respond(
   socket.set_multicast_interface(addr)
   socket.set_multicast_ttl(255)
   socket.set_multicast_loopback(true)
-  let buf = FixedArray::make(MAX_PACKET + 1, b'\x00')
+  let buf = FixedArray::make(@mdns.MAX_PACKET + 1, b'\x00')
   let loopback = addr.ip() >> 24 == 127U
   on_ready()
   let mut next_multicast = 0L
   let mut published = false
   defer (if published {
-    @async.protect_from_cancel(() => {
-      socket.sendto(service.response(goodbye=true), group)
-    }) catch {
+    @async.protect_from_cancel(() => socket.sendto(service.goodbye(), group)) catch {
       _ => ()
     }
   })
@@ -47,10 +57,10 @@ pub async fn respond(
       sent = 0
     }
     guard n > 0 &&
-      n <= MAX_PACKET &&
+      n <= @mdns.MAX_PACKET &&
       sent < 32 &&
       !peer.is_ipv6() &&
-      usable(peer.ip()) &&
+      @mdns.usable(peer.ip()) &&
       (peer.ip() >> 24 == 127U) == loopback else {
       continue
     }
@@ -85,12 +95,13 @@ pub async fn respond(
 pub async fn browse(
   interface_ip : String,
   timeout_ms~ : Int32 = 1500,
+  speaker~ : Bool = false,
 ) -> Array[Endpoint] {
   let addr = @socket.Addr::parse("\{interface_ip}:0")
   guard timeout_ms >= 100 &&
     timeout_ms <= 10000 &&
     !addr.is_ipv6() &&
-    usable(addr.ip()) else {
+    @mdns.usable(addr.ip()) else {
     fail("expected a local IPv4 address and 100..10000 ms timeout")
   }
   let socket = @socket.UdpServer(addr)
@@ -100,8 +111,8 @@ pub async fn browse(
   socket.set_multicast_loopback(true)
   let found : Map[(String, Int32), Endpoint] = Map([])
   let loopback = addr.ip() >> 24 == 127U
-  let buf = FixedArray::make(MAX_PACKET + 1, b'\x00')
-  let request = query()
+  let buf = FixedArray::make(@mdns.MAX_PACKET + 1, b'\x00')
+  let request = @mdns.query(speaker~)
   let start = @async.now()
   let mut resent = false
   let group = group_addr()
@@ -120,12 +131,17 @@ pub async fn browse(
       socket.recvfrom(buf)
     })
     guard packet is Some((n, peer)) &&
-      n <= MAX_PACKET &&
+      n <= @mdns.MAX_PACKET &&
       !peer.is_ipv6() &&
       (peer.ip() >> 24 == 127U) == loopback else {
       continue
     }
-    let endpoints = parse_reply(Bytes::from_array(buf[:n]), peer) catch {
+    let endpoints = @mdns.parse_reply(
+      Bytes::from_array(buf[:n]),
+      peer.ip(),
+      peer.port(),
+      speaker~,
+    ) catch {
       _ => []
     }
     for endpoint in endpoints {
@@ -143,4 +159,43 @@ pub async fn browse(
     }
   })
   results
+}
+
+///|
+/// Poll the current interface each round. The first callback delivers even
+/// an empty result. Later callbacks only report changes. The caller decides
+/// which address to trust and may stop by returning false.
+pub async fn watch(
+  interface_ip : () -> String,
+  speaker~ : Bool = false,
+  interval_ms~ : Int32 = 3000,
+  timeout_ms~ : Int32 = 1000,
+  on_change~ : (Array[Endpoint]) -> Bool,
+) -> Unit {
+  guard interval_ms >= 100 &&
+    interval_ms <= 60000 &&
+    timeout_ms >= 100 &&
+    timeout_ms <= 10000 else {
+    fail("invalid discovery interval")
+  }
+  let mut previous : Array[Endpoint]? = None
+  let mut last = ""
+  for ;; {
+    let ip = interface_ip()
+    let found = if ip.is_empty() {
+      []
+    } else {
+      browse(ip, speaker~, timeout_ms~) catch {
+        e => if @async.is_being_cancelled() { raise e } else { [] }
+      }
+    }
+    if last != ip || previous != Some(found) {
+      last = ip
+      previous = Some(found.copy())
+      if !on_change(found) {
+        return
+      }
+    }
+    @async.sleep(interval_ms)
+  }
 }

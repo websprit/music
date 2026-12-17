@@ -1,12 +1,24 @@
 package org.moonplay.server;
 
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.concurrent.ArrayBlockingQueue;
 
 /** Call run on a worker thread. Use a fresh sender for each run. */
 public final class MoonplaySender {
     public interface Listener {
         void onReady(int port, int udpPort);
         void onError(String message);
+        /** JSON reply or revision event. Runs on the sender thread. */
+        default void onEvent(String json) {}
+    }
+
+    /** Optional settings read once at startup. The app owns the paths. */
+    public static final class Options {
+        public int port, udpPort;
+        public boolean requireTrustedDevice;
+        public String identityPath;
+        public String statePath, discoveryName, libraryRoot, libraryIndex, networkOrigins;
     }
 
     @FunctionalInterface
@@ -36,6 +48,7 @@ public final class MoonplaySender {
     private final Listener listener;
     private final PCMSource pcm;
     private volatile boolean stopping;
+    private final ArrayBlockingQueue<byte[]> inbox = new ArrayBlockingQueue<>(32);
 
     public MoonplaySender(Listener listener) {
         this(listener, null);
@@ -51,19 +64,49 @@ public final class MoonplaySender {
         stopping = true;
     }
 
+    /** Queue a compact JSON command with optional raw PCM. A false result
+     * means the local queue is full, the packet is invalid or shutdown began. */
+    public boolean submit(String json, byte[] pcmBytes) {
+        if (stopping || json == null || json.isEmpty() || json.indexOf('\n') >= 0) return false;
+        byte[] header = encode(json);
+        if (header.length > 1_114_112) return false;
+        if (pcmBytes == null) return inbox.offer(header);
+        if (pcmBytes.length > 1_048_576 || header.length + 1 + pcmBytes.length > 1_114_112)
+            return false;
+        byte[] packet = Arrays.copyOf(header, header.length + 1 + pcmBytes.length);
+        packet[header.length] = '\n';
+        System.arraycopy(pcmBytes, 0, packet, header.length + 1, pcmBytes.length);
+        return inbox.offer(packet);
+    }
+
     /** Host callbacks run on the worker. Marshal UI updates to the UI thread. */
     public int run(String id, String name, String bindIP, String token, String file) {
         return run(id, name, bindIP, token, null, file);
     }
 
-    /** With no file or PCM source the sender loops a test tone. */
+    /** Without an initial file or PCM source, rooms start stopped. */
     public int run(String id, String name, String bindIP, String token,
                    String deviceToken, String file) {
+        return run(id, name, bindIP, token, deviceToken, file, new Options());
+    }
+
+    public int run(String id, String name, String bindIP, String token,
+                   String deviceToken, String file, Options options) {
         if (file != null && pcm != null) throw new IllegalArgumentException("choose one source");
         return nativeRun(encode(id), encode(name), encode(bindIP), encode(token),
                          encode(deviceToken), encode(file), pcm == null ? null : encode(pcm.id),
                          pcm == null ? 0 : pcm.sampleRate, pcm == null ? 0 : pcm.channels,
-                         pcm == null ? 0 : pcm.bitDepth, pcm == null ? 0 : pcm.frames);
+                         pcm == null ? 0 : pcm.bitDepth, pcm == null ? 0 : pcm.frames,
+                         options.port, options.udpPort, encode(options.statePath),
+                         encode(options.discoveryName), encode(options.libraryRoot),
+                         encode(options.libraryIndex), encode(options.networkOrigins),
+                         encode(options.identityPath), options.requireTrustedDevice);
+    }
+
+    private byte[] poll() { return inbox.poll(); }
+
+    private void event(byte[] json) {
+        listener.onEvent(new String(json, StandardCharsets.UTF_8));
     }
 
     private byte[] read(long first, int count) {
@@ -91,5 +134,8 @@ public final class MoonplaySender {
 
     private native int nativeRun(byte[] id, byte[] name, byte[] bindIP, byte[] token,
                                  byte[] deviceToken, byte[] file, byte[] contentID, int sampleRate,
-                                 int channels, int bitDepth, long frames);
+                                 int channels, int bitDepth, long frames, int port, int udpPort,
+                                 byte[] statePath, byte[] discoveryName, byte[] libraryRoot,
+                                 byte[] libraryIndex, byte[] networkOrigins, byte[] identityPath,
+                                 boolean requireTrustedDevice);
 }

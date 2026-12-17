@@ -7,8 +7,22 @@ priv struct Multiroom {
   default_room : Room
   rooms : Map[String, Room]
   mut revision : Int64
+  mut network_epoch : Int32
+  mut handshakes : Int32
+  mut clock_marked : Bool
+  network_changed : @cond_var.Cond
   writes : @async.Mutex
   store : StateStore?
+  mut tone_on_create : Bool
+  mut settings : Map[String, DeviceSettings]
+  receipts : Map[String, Receipt]
+  mut media : Media
+  events : EventLog
+  mut trusted : Map[String, TrustedDevice]
+  mut require_trusted_device : Bool
+  mut equalizers : Map[String, Json]
+  mut playlists : Map[String, Playlist]
+  mut saved_selections : Map[String, SavedRoom]?
 }
 
 ///|
@@ -27,6 +41,16 @@ fn Room::new(
     rate,
     app_input: source is Some({ input: App(_), .. }),
     timeline: Timeline::new(rate, frames),
+    track: Track::initial(source),
+    worker: None,
+    dsp_spec: {},
+    processor: None,
+    prior_processor: None,
+    fade_dsp: false,
+    measuring: false,
+    calibration: None,
+    playlist: None,
+    preview: None,
     players: Map([]),
     configured: Map([]),
     removed: false,
@@ -34,8 +58,11 @@ fn Room::new(
     group_volume: None,
     group_mute: None,
     preserve_offsets: false,
+    pair: None,
     encoder: @opus.Encoder::new(),
     opus_active: false,
+    bitrate: 192000,
+    stable_seconds: 0,
     frame_index: 0,
   }
 }
@@ -53,8 +80,22 @@ fn Multiroom::new(
     default_room: main,
     rooms: { "default": main },
     revision: 0L,
+    network_epoch: 0,
+    network_changed: @cond_var.Cond(),
+    handshakes: 0,
+    clock_marked: false,
     writes: @async.Mutex(),
     store,
+    tone_on_create: true,
+    settings: Map([]),
+    receipts: Map([]),
+    media: Media::empty(),
+    events: EventLog::new(),
+    trusted: Map([]),
+    require_trusted_device: false,
+    equalizers: Map([]),
+    playlists: Map([]),
+    saved_selections: None,
   }
 }
 
@@ -74,8 +115,15 @@ fn Multiroom::player(self : Multiroom, id : String) -> Player? {
 }
 
 ///|
-fn Multiroom::disconnect(self : Multiroom, id : String) -> Unit {
-  self.room_for(id).players.remove(id)
+fn Multiroom::disconnect(
+  self : Multiroom,
+  id : String,
+  player : Player,
+) -> Unit {
+  let room = self.room_for(id)
+  if room.players.get(id) is Some(current) && physical_equal(current, player) {
+    room.players.remove(id)
+  }
 }
 
 ///|
@@ -83,9 +131,23 @@ fn Multiroom::snapshot(self : Multiroom, now : Int64) -> Json {
   let speakers : Map[String, Json] = Map([])
   let groups : Map[String, Json] = Map([])
   for id, room in self.rooms {
-    groups[id] = room.group_snapshot(now)
+    groups[id] = room.group_snapshot(now, settings=self.settings)
     if room.speaker_snapshot() is Object(items) {
       for key, entry in items {
+        if entry is Object(fields) && self.settings.get(key) is Some(saved) {
+          fields["saved_settings"] = {
+            "volume": Json(saved.volume),
+            "muted": Json(saved.muted),
+            "channel_role": Json(saved.role),
+            "acoustic_delay_us": Json(saved.delay),
+          }
+          if fields.get("online") is Some(False) {
+            fields["channel_role"] = Json(saved.role)
+            fields["volume"] = Json(saved.volume)
+            fields["muted"] = Json(saved.muted)
+            fields["acoustic_delay_us"] = Json(saved.delay)
+          }
+        }
         speakers[key] = entry
       }
     }
@@ -95,6 +157,7 @@ fn Multiroom::snapshot(self : Multiroom, now : Int64) -> Json {
     "speakers": Json::object(speakers),
     "groups": Json::object(groups),
     "default_group_id": "default",
+    "named_playlists": self.public_playlist_map(),
   }
 }
 
@@ -116,9 +179,15 @@ fn Multiroom::move_player(
   dest.configured[id] = true
   guard prev.players.get(id) is Some(p) else { return }
   prev.players.remove(id)
+  p.session.changes += 1
   dest.players[id] = p
   p.flush()
   p.send_control(dest.group_message())
+  dest.notify_roles(p, sent - self.origin)
+  p.send_artwork(dest.track.artwork, sent - self.origin)
+  if !p.audio() {
+    return
+  }
   if prev.timeline.state == Playing {
     p.send_control({ kind: "stream/clear", payload: { "roles": ["player"] }, })
   }
@@ -159,8 +228,11 @@ fn Multiroom::replace_members(
 
 ///|
 fn validated_id(raw : String) -> String raise {
-  let id = raw.trim().to_owned()
-  guard !id.is_empty() && @utf8.encode(id).length() <= 128 else {
+  let id = raw
+  guard !id.is_empty() &&
+    id.trim() == id &&
+    !id.iter().any(c => c.is_control()) &&
+    @utf8.encode(id).length() <= 128 else {
     fail("invalid id")
   }
   id
@@ -208,6 +280,9 @@ fn update_group(
     name.trim().to_owned()
   }
   if action is Some(cmd) {
+    if room.track.empty && cmd is (Play | Pause) {
+      fail("no audio selected")
+    }
     ignore(room.timeline.apply(cmd, now))
   }
 }
@@ -218,6 +293,12 @@ priv suberror GroupError {
   MissingGroup
   StaleRevision
   SaveFailed
+  UnsupportedCommand
+  Offline
+  KeyConflict
+  StaleCalibration
+  BusyRoom
+  LibraryBusy
 }
 
 ///|
@@ -227,8 +308,7 @@ fn Multiroom::lookup(self : Multiroom, id : String) -> Room raise {
 }
 
 ///|
-/// Only the host-selected input or the built-in test tone can be selected
-/// over HTTP. All input is validated before mutating an active group.
+/// Construct an isolated room. Dynamic sources are resolved by the transaction.
 fn Multiroom::create_group(
   self : Multiroom,
   fields : Map[String, Json],
@@ -241,6 +321,8 @@ fn Multiroom::create_group(
       | "playback_state"
       | "members"
       | "source"
+      | "volume"
+      | "muted"
       | "preserve_volume_offsets") else {
       fail("unsupported group field")
     }
@@ -265,6 +347,21 @@ fn Multiroom::create_group(
   }
   let ids = validate_members(fields.get_or_default("members", []))
   let room = Room::new(id, id, self.origin, source)
+  if self.media.initial is Some(track) && source is Some(_) {
+    room.track = track
+  }
+  if fields.get("volume") is Some(value) {
+    let v : Int32 = @json.from_json(value)
+    guard v >= 0 && v <= 100 else { fail("invalid volume") }
+    room.group_volume = Some(v)
+  }
+  if fields.get("muted") is Some(value) {
+    room.group_mute = Some(@json.from_json(value))
+  }
+  if source is None && !self.tone_on_create && !fields.contains("source") {
+    room.timeline.state = Stopped
+    room.track = { ..room.track, empty: true, }
+  }
   update_group(room, fields, now)
   self.rooms[id] = room
   self.replace_members(room, ids, self.origin + now)

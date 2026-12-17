@@ -71,7 +71,7 @@ async test "invalid clip metadata and incomplete, oversized or failed PCM reads 
 }
 
 ///|
-async test "persisted app inputs check identity and never publish the host content id" {
+async test "a replacement app clip keeps rooms, drops old positions and never publishes host IDs" {
   let dir = @fs.tmpdir(prefix="moonplay-app")
   defer @fs.rmdir(dir, recursive=true)
   let path = dir + "/rooms.json"
@@ -96,6 +96,7 @@ async test "persisted app inputs check identity and never publish the host conte
       "source": { "kind": "file", "uri": "local" },
     }
     assert_true((Some(m.create_group(bad, 0L)) catch { _ => None }) is None)
+    group.timeline.first_frame = 2L
     store.save(m, 0L)
     let next = store.load(input, 0L)
     assert_true(next.lookup("two").app_input)
@@ -103,7 +104,9 @@ async test "persisted app inputs check identity and never publish the host conte
   let other = Some(Source::from_pcm({ ..clip, id: "another-track", }))
   let store = StateStore::open(path, None, other)
   defer store.close()
-  assert_true((Some(store.load(other, 0L)) catch { _ => None }) is None)
+  let restored = store.load(other, 0L)
+  assert_true(restored.lookup("two").app_input)
+  assert_eq(restored.lookup("two").timeline.first_frame, 0L)
 }
 
 ///|

@@ -1,7 +1,5 @@
 import {
-  "moonplay/core",
-  "moonbitlang/core/buffer",
-  "moonbitlang/core/encoding/utf8",
+  "moonplay/core/mdns",
   "moonbitlang/async",
   "moonbitlang/async/socket",
 }

@@ -27,6 +27,10 @@ extern "c" fn device_delay(handle : Handle) -> Int32 = "moonplay_alsa_delay"
 
 ///|
 #borrow(handle)
+extern "c" fn last_observation(handle : Handle) -> Int32 = "moonplay_alsa_observation"
+
+///|
+#borrow(handle)
 extern "c" fn clear_pcm(handle : Handle) -> Int32 = "moonplay_alsa_clear"
 
 ///|
@@ -37,20 +41,29 @@ extern "c" fn recoveries(handle : Handle) -> Int32 = "moonplay_alsa_recoveries"
 pub struct Sink {
   priv mut generation : Int32
   priv mut has_delay : Bool
-  priv handle : Handle
+  priv mut handle : Handle
   priv format : @core.AudioFormat
+  priv s32 : Bool
 }
 
 ///|
 /// Open a Linux ALSA device. No device is opened by default.
-pub fn Sink::open(name : String, format : @core.AudioFormat) -> Sink raise {
+pub fn Sink::open(
+  name : String,
+  format : @core.AudioFormat,
+  s32~ : Bool = false,
+) -> Sink raise {
   guard format.is_playable() && !name.is_empty() && !name.contains("\u0000") else {
     fail("invalid ALSA device name or PCM format")
   }
   let handle = open_device(
     @utf8.encode(name) + b"\x00",
     format.sample_rate,
-    format.bit_depth,
+    if s32 {
+      32
+    } else {
+      format.bit_depth
+    },
   )
   let code = status(handle)
   guard code >= 0 else {
@@ -58,7 +71,20 @@ pub fn Sink::open(name : String, format : @core.AudioFormat) -> Sink raise {
       "ALSA open failed (\{code}), check Linux ALSA support, PCM name and format",
     )
   }
-  { handle, format, generation: 0, has_delay: false, }
+  { handle, format, generation: 0, has_delay: false, s32, }
+}
+
+///|
+/// Align the sign bit with the DAC's most significant bit, preserving gain.
+fn widen(data : BytesView, width : Int32) -> Bytes {
+  Bytes::makei(data.length() / width * 4, i => {
+    let j = i % 4 - (4 - width)
+    if j < 0 {
+      0
+    } else {
+      data[i / 4 * width + j]
+    }
+  })
 }
 
 ///|
@@ -66,7 +92,11 @@ pub fn Sink::open(name : String, format : @core.AudioFormat) -> Sink raise {
 pub async fn Sink::write(self : Sink, data : BytesView) -> Unit {
   ignore(self.format.pcm_frames(data))
   let generation = self.generation
-  let bytes = data.to_owned()
+  let bytes = if self.s32 {
+    widen(data, self.format.bit_depth / 8)
+  } else {
+    data.to_owned()
+  }
   @async.with_timeout(2000, () => {
     let mut pos = 0
     while pos < bytes.length() && generation == self.generation {
@@ -101,7 +131,38 @@ pub async fn Sink::drain(self : Sink) -> Unit {
 
 ///|
 pub fn Sink::close(self : Sink) -> Unit {
+  self.generation += 1
   close_device(self.handle)
+}
+
+///|
+/// Attempt the new PCM device first. A failed open preserves the old stream.
+pub fn Sink::switch_device(self : Sink, name : String) -> Unit raise {
+  let replacement = Sink::open(name, self.format, s32=self.s32)
+  self.close()
+  self.handle = replacement.handle
+  self.has_delay = false
+}
+
+///|
+pub(all) enum Observation {
+  Unavailable
+  Estimated
+  Timestamped(age_us~ : Int32)
+}
+
+///|
+/// Quality of the latest queued_frames observation. Age is measured in the
+/// driver's monotonic clock and is not a bound on acoustic output delay.
+pub fn Sink::observation(self : Sink) -> Observation {
+  if !self.has_delay {
+    return Unavailable
+  }
+  match last_observation(self.handle) {
+    -2 => Unavailable
+    -1 => Estimated
+    age_us => Timestamped(age_us~)
+  }
 }
 
 ///|
@@ -122,6 +183,7 @@ pub fn Sink::queued_frames(self : Sink) -> Int32? {
 ///|
 pub fn Sink::clear(self : Sink) -> Unit raise {
   self.generation += 1
+  self.has_delay = false
   let rc = clear_pcm(self.handle)
   guard rc >= 0 else { fail("ALSA flush failed (\{rc})") }
 }

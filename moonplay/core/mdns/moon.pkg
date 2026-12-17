@@ -1,0 +1,9 @@
+import {
+  "moonplay/core",
+  "moonbitlang/core/buffer",
+  "moonbitlang/core/encoding/utf8",
+}
+
+import {
+  "moonbitlang/async/socket",
+} for "wbtest"

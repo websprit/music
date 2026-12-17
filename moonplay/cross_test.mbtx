@@ -2,11 +2,26 @@
 import {
   "moonbitlang/core/env",
   "moonbitlang/core/json",
+  "moonbitlang/core/string",
   "moonbitlang/async",
   "moonbitlang/async/fs",
+  "moonbitlang/async/process",
   "moonbitlang/async/shell",
 }
 ----
+
+///|
+fn positive_counter(output : String, name : String) -> Bool {
+  let prefix = name + "="
+  for line in output.split("\n") {
+    for entry in line.trim().split(" ") {
+      if entry.strip_prefix(prefix) is Some(value) {
+        return (@string.parse_int(value) catch { _ => 0 }) > 0
+      }
+    }
+  }
+  false
+}
 
 ///|
 /// The server has a private loopback network. Only the emulated speakers use its
@@ -66,6 +81,8 @@ async fn speaker(
     sysroot,
     "-E",
     "ALSA_CONFIG_PATH=" + sysroot + "/usr/share/alsa/alsa.conf",
+    "-E",
+    "MOONPLAY_ALSA_S32=" + (if codec == "flac24" { "1" } else { "0" }),
     "/out/" + exe,
     "127.0.0.1",
     "18937",
@@ -79,11 +96,91 @@ async fn speaker(
   guard report.contains("chunks=\{chunks} frames=") &&
     report.contains("dropped=0 retries=0") &&
     report.contains("recoveries=0") &&
-    !report.contains("udp_samples=0") &&
-    !report.contains("ws_samples=0") else {
+    (codec != "flac24" || report.contains("alsa_format=S32_LE")) &&
+    positive_counter(report, "udp_samples") &&
+    positive_counter(report, "ws_samples") else {
     fail("\{codec} failed\n\{report}")
   }
   println("\{codec} \{report.trim()}")
+}
+
+///|
+async fn distinct_addresses(id : String, arch : String) -> Unit {
+  // Linux loopback routes all of 127/8. Binding one end to .2 makes
+  // accidental use of the local address for peer clock probes observable.
+  for passive in [false, true] {
+    let server = if passive { "127.0.0.1" } else { "127.0.0.2" }
+    let port = if passive { "18943" } else { "18941" }
+    let start = ["exec", "-d", "-e", "MOONPLAY_BIND_IP=" + server]
+    if passive {
+      start.append([
+        "-e", "MOONPLAY_SPEAKER_HOST=127.0.0.2", "-e", "MOONPLAY_SPEAKER_PORT=18945",
+        "-e", "MOONPLAY_SPEAKER_ID=distinct",
+      ])
+    }
+    start.append([
+      id,
+      "env",
+      "-u",
+      "MOONPLAY_STATE_FILE",
+      "-u",
+      "MOONPLAY_MDNS_NAME",
+      "timeout",
+      "25",
+      "/out/server-" + arch,
+      port,
+      "0",
+    ])
+    @shell.Cmd("docker", start).run(timeout_ms=5000)
+    let base = "http://" + server + ":" + port
+    @shell.Cmd("docker", [
+      "exec",
+      id,
+      "curl",
+      "--silent",
+      "--show-error",
+      "--noproxy",
+      "*",
+      "--fail",
+      "--retry",
+      "3",
+      "--max-time",
+      "2",
+      "--retry-connrefused",
+      base + "/healthz",
+    ])
+    .output(timeout_ms=15000)
+    .check()
+    let args = ["exec"]
+    if passive {
+      args.append(["-e", "MOONPLAY_LISTEN=1"])
+    }
+    args.append([
+      id,
+      "timeout",
+      "12",
+      "/out/speaker-" + arch,
+      "127.0.0.2",
+      if passive {
+        "18945"
+      } else {
+        port
+      },
+      "18",
+      "-",
+      "16",
+      "distinct",
+    ])
+    let result = @shell.Cmd("docker", args).output(timeout_ms=18000)
+    let stats = result.stdout()
+    guard result.exit_code() == 0 &&
+      stats.contains("chunks=18 frames=17280") &&
+      positive_counter(stats, "udp_samples") &&
+      positive_counter(stats, "ws_samples") else {
+      fail("distinct IPs, passive=\{passive}: \{stats} \{result.stderr()}")
+    }
+    println("\{arch} distinct IPs, passive=\{passive} \{stats.trim()}")
+  }
 }
 
 ///|
@@ -104,10 +201,15 @@ async fn remove_container(id : String) -> Unit nocancel {
 ///|
 async fn main {
   let args = @env.args()
-  guard args.length() == 2 && args[1] is ("arm64" | "amd64") else {
-    fail("usage: moon run --target native cross_test.mbtx -- arm64|amd64")
+  guard args.length() == 2 && args[1] is ("arm64" | "amd64" | "windows") else {
+    fail(
+      "usage: moon run --target native cross_test.mbtx -- arm64|amd64|windows",
+    )
   }
   let arch = args[1]
+  if arch == "windows" {
+    return windows()
+  }
   let dir = @fs.realpath("_build/linux")
   for exe in ["server-" + arch, "speaker-" + arch, "speaker-rk3308"] {
     guard @fs.can_execute(dir + "/" + exe) else {
@@ -205,6 +307,37 @@ async fn main {
     @async.sleep(200)
     assert_true(control(id, "play") is { "playback_state": "playing", .. })
   }
+  for suffix in ["", "-opus"] {
+    let name = "receiver-rk3308" + suffix
+    if !@fs.can_execute(dir + "/" + name) {
+      continue
+    }
+    let receiver = @shell.Cmd("docker", [
+      "run",
+      "--rm",
+      "--pull",
+      "never",
+      "--read-only",
+      "--platform",
+      "linux/amd64",
+      "--network",
+      "container:" + id,
+      "-v",
+      dir + ":/out:ro",
+      "rk3308-buildroot-sdk:local",
+      "timeout",
+      "20",
+      "qemu-arm",
+      "-L",
+      "/opt/rk3308-sdk/arm-buildroot-linux-gnueabihf/sysroot",
+      "/out/" + name,
+      "18937",
+    ]).output(timeout_ms=25000)
+    guard receiver.exit_code() == 0 && receiver.stdout().contains("20 packets") else {
+      fail("\{name}: \{receiver.stdout()} \{receiver.stderr()}")
+    }
+    println(receiver.stdout().trim())
+  }
   let saved = @shell.Cmd("docker", ["exec", id, "cat", "/state/rooms.json"]).output(
     timeout_ms=10000,
   )
@@ -219,4 +352,235 @@ async fn main {
     },
   )
   println("\{arch} -> armhf completed with pause, resume and saved revision 4")
+  for n in 0..<2 {
+    let capture = @shell.Cmd("docker", [
+      "exec",
+      "-e",
+      "MOONPLAY_INTERFACE_IP=127.0.0.1",
+      "-e",
+      "MOONPLAY_SPEAKER_STATE_FILE=/state/speaker.json",
+      "-e",
+      "MOONPLAY_TARGET_NAME=play-test",
+      id,
+      "timeout",
+      "10",
+      "/out/speaker-" + arch,
+      "auto",
+      "0",
+      "12",
+      "-",
+      "16",
+      "auto-test",
+    ]).output(timeout_ms=15000)
+    guard capture.exit_code() == 0 &&
+      capture.stdout().contains("chunks=12") &&
+      capture.stdout().contains("dropped=0") else {
+      fail("discovery pass \{n}: \{capture.stdout()} \{capture.stderr()}")
+    }
+    let state = @shell.Cmd("docker", ["exec", id, "cat", "/state/speaker.json"]).output(
+      timeout_ms=5000,
+    )
+    assert_true(
+      @json.parse(state.stdout())
+      is { "server_id": "moonplay-test-1", "client_id": "auto-test", .. },
+    )
+  }
+  println("\{arch} -> discovered, persisted and reconnected")
+  distinct_addresses(id, arch)
+}
+
+///|
+/// A prebuilt x64 Wine environment and a private Docker loopback. Keep
+/// builds, fixture and toolchain read-only, with no access to the LAN.
+async fn windows() -> Unit {
+  guard @env.get_env_var("MOONPLAY_WINE_IMAGE") is Some(image) &&
+    !image.is_empty() &&
+    !image.has_prefix("-") else {
+    fail("set MOONPLAY_WINE_IMAGE to a local Debian amd64 image with wine64")
+  }
+  let dir = @fs.realpath("_build")
+  // Docker -v creates a directory for a missing host path. Validate the
+  // external receiver before starting Wine so a missing tool is actionable.
+  for
+    file in [
+      "/linux/speaker-amd64", "/windows/host.exe", "/windows/worker.exe", "/windows/moonplay_server.dll",
+    ] {
+    guard @fs.exists(dir + file) && @fs.kind(dir + file) is Regular else {
+      fail(
+        "Expected file _build\{file}. Build the Linux amd64 speaker and Windows SDK before running the Wine test.",
+      )
+    }
+  }
+  let work = @fs.tmpdir(prefix="moonplay-win-test")
+  defer @fs.rmdir(work, recursive=true)
+  let music = work + "/音频 sample.flac"
+  @shell.Cmd("ffmpeg", [
+    "-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=523:sample_rate=44100:duration=8",
+    "-ac", "2", "-sample_fmt", "s16", music,
+  ]).run(timeout_ms=10000)
+  @shell.Cmd("ffmpeg", [
+    "-nostdin",
+    "-v",
+    "error",
+    "-i",
+    music,
+    "-f",
+    "s16le",
+    work + "/expected.pcm",
+  ]).run(timeout_ms=10000)
+  let start = @shell.Cmd("docker", [
+    "run",
+    "--detach",
+    "--rm",
+    "--pull",
+    "never",
+    "--network",
+    "none",
+    "--platform",
+    "linux/amd64",
+    "-e",
+    "WINEARCH=win64",
+    "-e",
+    "WINEDEBUG=-all",
+    "-e",
+    "WINEPREFIX=/tmp/prefix",
+    "-e",
+    "WINESERVER=/usr/lib/wine/wineserver64",
+    "-e",
+    "WINELOADER=/usr/lib/wine/wine64",
+    "-e",
+    "WINEDLLOVERRIDES=mscoree,mshtml=",
+    "-e",
+    "LC_ALL=C.UTF-8",
+    "-v",
+    dir + "/windows:/win:ro",
+    "-v",
+    dir + "/linux/speaker-amd64:/speaker:ro",
+    "-v",
+    work + ":/music:ro",
+    "-w",
+    "/tmp",
+    image,
+    "sleep",
+    "120",
+  ]).output(timeout_ms=15000)
+  start.check()
+  let id = start.stdout().trim().to_owned()
+  guard id.length() == 64 && id.iter().all(c => c.is_ascii_hexdigit()) else {
+    fail("Docker did not return a container ID")
+  }
+  defer remove_container(id)
+  @shell.Cmd("docker", ["exec", id, "mkdir", "-m", "700", "/tmp/prefix"]).run()
+  @shell.Cmd("docker", ["exec", id, "/usr/lib/wine/wineserver64", "-p120"]).run()
+  let wine = ["exec", id, "/usr/lib/wine/wine64"]
+  for
+    args in [
+      ["/win/host.exe"],
+      ["/win/host.exe", "--local"],
+      ["/win/worker.exe"],
+    ] {
+    let app_result = @shell.Cmd("docker", wine + args).output(timeout_ms=30000)
+    guard app_result.exit_code() == 0 &&
+      !app_result.stderr().contains("Unhandled") &&
+      !app_result.stdout().contains("Unhandled") &&
+      app_result
+      .stdout()
+      .contains(if args[0] == "/win/worker.exe" { "ready " } else { "OK" }) else {
+      fail(app_result.stdout() + app_result.stderr())
+    }
+    println(app_result.stdout().trim())
+  }
+  let cases = ["memory", "flac16"]
+  if @env.get_env_var("MOONPLAY_VERIFY_OPUS") == Some("1") {
+    cases.push("opus")
+  }
+  for mode in cases {
+    let args = if mode == "memory" {
+      ["/win/host.exe", "--stream"]
+    } else {
+      ["/win/worker.exe", "Z:\\music\\音频 sample.flac"]
+    }
+    @async.with_timeout(20000, () => {
+      @async.with_task_group() <| group => {
+        let (log, stdout) = @process.read_from_process()
+        defer log.close()
+        let err = work + "/" + mode + ".log"
+        let app = @process.spawn(
+          group,
+          "docker",
+          wine + args,
+          stdout~,
+          stderr=@process.redirect_to_file(err),
+        )
+        guard log.read_until("\n") is Some(line) &&
+          line.trim().split(" ").to_array() is ["ready", port, _] else {
+          fail("Windows sender did not start: " + @fs.read_file(err).text())
+        }
+        let dest = "/tmp/" + mode + ".pcm"
+        let codec = if mode == "opus" { "opus" } else { "flac16" }
+        let n = if mode == "memory" { "40" } else { "20" }
+        let capture = @shell.Cmd("docker", [
+          "exec",
+          id,
+          "/speaker",
+          "127.0.0.1",
+          port.to_owned(),
+          n,
+          dest,
+          codec,
+          "win-check",
+        ]).output(timeout_ms=12000)
+        let tail = log.read_all().text()
+        let status = app.wait()
+        let stderr = @fs.read_file(err).text()
+        guard capture.exit_code() == 0 else {
+          fail(
+            "Windows capture failed (\{capture.exit_code()}): " +
+            capture.stdout() +
+            capture.stderr() +
+            stderr +
+            tail,
+          )
+        }
+        guard status == 0 &&
+          !stderr.contains("Unhandled") &&
+          !tail.contains("Unhandled") else {
+          fail("Windows shutdown failed: " + stderr + tail)
+        }
+        let stats = capture.stdout()
+        guard stats.contains("chunks=" + n + " ") &&
+          stats.contains("dropped=0 retries=0") &&
+          positive_counter(stats, "udp_samples") &&
+          positive_counter(stats, "ws_samples") else {
+          fail("Windows capture failed: " + stats + capture.stderr())
+        }
+        let raw = @shell.Cmd("docker", ["exec", id, "cat", dest]).output(
+          timeout_ms=5000,
+        )
+        raw.check()
+        let bytes = raw.stdout_bytes()
+        match mode {
+          "memory" => {
+            let expected = Bytes::makei(38400 * 4, i => {
+              let n = i / 4 % 48 * 256 - 6016
+              let value = if i % 4 < 2 { n } else { -n }
+              (value >> (i % 2 * 8)).to_byte()
+            })
+            assert_true(bytes == expected)
+          }
+          "flac16" => {
+            assert_eq(bytes.length(), 70560)
+            assert_true(
+              bytes[:] == @fs.read_file(work + "/expected.pcm").binary()[:70560],
+            )
+          }
+          _ =>
+            assert_true(
+              bytes.length() == 76800 && bytes != Bytes::make(76800, 0),
+            )
+        }
+        println("Windows \{mode} " + stats.trim().to_owned())
+      }
+    })
+  }
 }

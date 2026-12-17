@@ -33,6 +33,7 @@ priv suberror SessionError {
   OutputFailed(Error)
   ClockTimeout
   DuplicateClient(String)
+  SenderUnavailable
 }
 
 ///|
@@ -45,6 +46,7 @@ fn retryable(err : Error) -> Bool {
     | @async.TimeoutError
     | @socket.ResolveHostnameError(_)
     | ClockTimeout
+    | SenderUnavailable
     | DuplicateClient(_) => true
     @websocket.ConnectionClosed(GoingAway | Abnormal | InternalError, _) => true
     @websocket.HandshakeRejected(_, response) =>

@@ -4,12 +4,13 @@ package "moonplay/server"
 import {
   "moonbitlang/async/http",
   "moonbitlang/async/socket",
+  "moonbitlang/core/json",
 }
 
 // Values
-pub async fn run(bind_ip? : String, port? : Int32, udp_port? : Int32, server_id? : String, name? : String, source_path? : String, pcm? : PcmSource, state_path? : String, discovery_name? : String, control_token? : String, device_token? : String, on_ready? : (Listening) -> Unit raise, await_stop? : async () -> Unit) -> Unit
+pub async fn run(bind_ip? : String, port? : Int32, udp_port? : Int32, server_id? : String, identity_path? : String, name? : String, source_path? : String, pcm? : PcmSource, test_tone? : Bool, library_root? : String, library_index? : String, probe_file? : async (String) -> @json.Json, read_artwork? : async (String) -> Bytes, control? : LocalControl, outbound? : Array[SpeakerTarget], network_origins? : Array[String], decode_file? : async (String, String) -> Unit, clips? : Map[String, PcmSource], state_path? : String, discovery_name? : String, control_token? : String, require_trusted_device? : Bool, device_token? : String, on_ready? : (Listening) -> Unit raise, await_stop? : async () -> Unit) -> Unit
 
-pub async fn serve(@http.Server, @socket.UdpServer, server_id? : String, name? : String, source_path? : String, pcm? : PcmSource, state_path? : String, discovery_name? : String, control_token? : String, device_token? : String, on_ready? : (Listening) -> Unit raise, await_stop? : async () -> Unit) -> Unit
+pub async fn serve(@http.Server, @socket.UdpServer, server_id? : String, identity_path? : String, name? : String, source_path? : String, pcm? : PcmSource, test_tone? : Bool, library_root? : String, library_index? : String, probe_file? : async (String) -> @json.Json, read_artwork? : async (String) -> Bytes, control? : LocalControl, outbound? : Array[SpeakerTarget], network_origins? : Array[String], decode_file? : async (String, String) -> Unit, clips? : Map[String, PcmSource], state_path? : String, discovery_name? : String, control_token? : String, require_trusted_device? : Bool, device_token? : String, on_ready? : (Listening) -> Unit raise, await_stop? : async () -> Unit) -> Unit
 
 // Errors
 
@@ -19,6 +20,11 @@ pub struct Listening {
   udp : @socket.Addr
 }
 
+pub(all) struct LocalControl {
+  poll : () -> Bytes?
+  on_event : (@json.Json) -> Unit
+}
+
 pub(all) struct PcmSource {
   id : String
   sample_rate : Int32
@@ -26,6 +32,13 @@ pub(all) struct PcmSource {
   bit_depth : Int32
   frames : Int64
   read_at : async (Int64, Int32) -> Bytes
+}
+
+pub(all) struct SpeakerTarget {
+  client_id : String
+  host : String
+  port : Int32
+  token : String?
 }
 
 // Type aliases

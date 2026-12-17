@@ -2,15 +2,34 @@
 package "moonplay/speaker"
 
 import {
+  "moonbitlang/async/socket",
   "moonplay/core",
+  "moonplay/core/mdns",
+  "moonplay/core/render",
 }
 
 // Values
-pub async fn receive(String, Int32, client_id? : String, ws_path? : String, limit? : Int32, max_retries? : Int32, keep_late? : Bool, on_retry? : (Int32) -> Unit, bits? : Int32, udp? : Bool, codec? : String, token? : String, audio_latency_us? : Int32, playout? : Playout, on_format? : async (@core.AudioFormat) -> Unit, on_pcm~ : async (@core.AudioFormat, @core.Frame) -> Unit) -> Report
+pub async fn receive(String, Int32, client_id? : String, ws_path? : String, limit? : Int32, continuous? : Bool, max_retries? : Int32, keep_late? : Bool, on_retry? : (Int32) -> Unit, bits? : Int32, udp? : Bool, codec? : String, mono? : Bool, token? : String, listen? : Bool, discovery_name? : String, auto_discovery? : AutoDiscovery, network_generation? : () -> Int32, state_path? : String, on_listening? : (@socket.Addr) -> Unit, audio_latency_us? : Int32, playout? : Playout, device? : Device, request_focus? : () -> Bool, on_format? : async (@core.AudioFormat) -> Unit, on_pcm~ : async (@core.AudioFormat, @core.Frame) -> Unit) -> Report
 
 // Errors
 
 // Types and methods
+pub(all) struct AutoDiscovery {
+  interface_ip : () -> String
+  name_filter : String?
+  server_id : String?
+  accept : ((@mdns.Endpoint) -> Bool)?
+}
+
+pub(all) struct Device {
+  name : String
+  controller : Bool
+  pause_on_loss : Bool
+  poll : () -> @render.DeviceAction?
+  on_event : (@core.Message) -> Unit
+  on_data : (@core.Frame) -> Unit
+}
+
 pub(all) struct Playout {
   lead_us : Int64
   queued_frames : () -> Int32?
@@ -36,8 +55,10 @@ pub(all) struct Report {
   ws_samples : Int32
   correction_ppm : Double
   hard_adjustments : Int32
+  concealed : Int32
 }
 
 // Type aliases
+pub using @render {type DeviceAction}
 
 // Traits

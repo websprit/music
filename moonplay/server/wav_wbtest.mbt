@@ -100,3 +100,27 @@ async test "malformed WAV input fails before broadcasting partial frames" {
     }
   }
 }
+
+///|
+async test "native Float32 WAV at 32 kHz clamps extreme values and silences NaN" {
+  let dir = @fs.tmpdir(prefix="moonplay-float")
+  defer @fs.rmdir(dir, recursive=true)
+  let path = dir + "/samples.wav"
+  let format : @core.AudioFormat = {
+    codec: "pcm",
+    sample_rate: 32000,
+    channels: 2,
+    bit_depth: 32,
+  }
+  let data = b"\x00\x00\x80\xbf\x00\x00\x80\x3f\x00\x00\xc0\x7f\x00\x00\x00\x3f"
+  let hdr = format.wav_header(16L)
+  @fs.write_file(
+    path,
+    hdr[:20].to_owned() + b"\x03" + hdr[21:].to_owned() + data,
+  )
+  let file = Wav::open(path)
+  defer file.file.close()
+  let result = file.chunk(0L)
+  assert_eq(result.length(), 1280)
+  assert_eq(result[:4].to_owned(), [-8388608, 8388607, 0, 4194304])
+}

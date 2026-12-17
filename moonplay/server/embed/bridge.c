@@ -1,5 +1,6 @@
 #include "include/moonplay_server.h"
 #include <moonbit.h>
+#include <stddef.h>
 #include <string.h>
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -21,10 +22,18 @@ int32_t moonplay_server_run(Host host) {
     static atomic_flag busy = ATOMIC_FLAG_INIT;
 #endif
     static int initialized = 0;
-    if (!host || host->struct_size != sizeof(*host) || !host->should_stop ||
+    if (!host || (host->struct_size != sizeof(*host) &&
+                  host->struct_size != offsetof(moonplay_server_options, identity_path) &&
+                  host->struct_size != offsetof(moonplay_server_options, library_root)) ||
+        !host->should_stop ||
         (host->pcm && (!host->pcm->id || !host->pcm->read_at || host->source_path))) {
         return MOONPLAY_INVALID_OPTIONS;
     }
+    moonplay_server_options copy = {0};
+    memcpy(&copy, host, host->struct_size);
+    if (copy.poll && !copy.on_event)
+        return MOONPLAY_INVALID_OPTIONS;
+    host = &copy;
 #ifdef _WIN32
     if (InterlockedCompareExchange(&busy, 1, 0))
         return MOONPLAY_BUSY;
@@ -66,7 +75,8 @@ moonbit_bytes_t moonplay_host_text(void *context, int32_t field) {
     const char *fields[] = {
         host->bind_ip,       host->server_id,    host->name,
         host->source_path,   host->state_path,   host->discovery_name,
-        host->control_token, host->device_token, host->pcm ? host->pcm->id : NULL};
+        host->control_token, host->device_token, host->pcm ? host->pcm->id : NULL,
+        host->library_root, host->library_index, host->network_origins, host->identity_path};
     const char *value = fields[field];
     if (!value)
         return moonbit_make_bytes(0, 0);
@@ -84,6 +94,10 @@ void moonplay_host_ready(void *context, int32_t port, int32_t udp) {
         host->on_ready(host->context, port, udp);
 }
 
+int32_t moonplay_host_require_trust(void *context) {
+    return ((Host)context)->require_trusted_device != 0;
+}
+
 int32_t moonplay_host_stop(void *context) {
     Host host = context;
     return host->should_stop(host->context) != 0;
@@ -98,4 +112,17 @@ void moonplay_host_error(void *context, moonbit_bytes_t msg) {
     Host host = context;
     if (host->on_error)
         host->on_error(host->context, (const char *)msg);
+}
+
+int32_t moonplay_host_callbacks(Host host) {
+    return host->poll ? 2 : (host->on_event ? 1 : 0);
+}
+
+int32_t moonplay_host_poll(Host host, moonbit_bytes_t dst) {
+    return host->poll ? host->poll(host->context, dst, Moonbit_array_length(dst)) : 0;
+}
+
+void moonplay_host_event(Host host, moonbit_bytes_t json) {
+    if (host->on_event)
+        host->on_event(host->context, (const char *)json);
 }

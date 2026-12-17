@@ -1,0 +1,51 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "moonplay/core/render"
+
+import {
+  "moonbitlang/core/buffer",
+  "moonbitlang/core/json",
+  "moonplay/core",
+}
+
+// Values
+pub fn focus_gain(String, Double) -> Double raise
+
+pub fn key(Int32, Int32) -> DeviceAction?
+
+pub fn read_sample(BytesView, Int32, Int32) -> Int32
+
+pub fn write_sample(@buffer.Buffer, Double, Int32) -> Unit
+
+// Errors
+
+// Types and methods
+pub(all) enum DeviceAction {
+  Media(@json.Json)
+  Local(@core.PlayerCommand)
+  Focus(String, Double)
+  Stop
+}
+
+pub struct Output {
+  mut volume : Int32
+  mut acoustic_delay_us : Int32
+  mut audio_latency_us : Int32
+  mut muted : Bool
+  mut role : String
+  mut dirty : Bool
+  mut lost : Bool
+  // private fields
+}
+pub fn Output::advance_us(Self) -> Int64
+pub fn Output::command(Self, @core.PlayerCommand, Int32) -> Unit
+pub fn Output::mark_sent(Self) -> Unit
+pub fn Output::new() -> Self
+pub fn Output::render(Self, @core.Frame, Int32) -> @core.Frame
+pub fn Output::set_focus(Self, Bool, Double, Int32) -> Unit
+pub fn Output::set_latency(Self, Int32) -> Unit
+pub fn Output::set_role(Self, String, Int32) -> Unit
+pub fn Output::state(Self, Bool) -> @core.Message
+
+// Type aliases
+
+// Traits

@@ -1,0 +1,1656 @@
+----
+import {
+  "moonbitlang/core/encoding/base64",
+  "moonbitlang/core/buffer",
+  "moonbitlang/core/math",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+  "moonbitlang/async",
+  "moonbitlang/async/fs",
+  "moonbitlang/async/http",
+  "moonbitlang/async/process",
+  "moonbitlang/async/shell",
+  "moonbitlang/async/socket",
+  "moonbitlang/async/websocket",
+}
+----
+
+///|
+/// See VERIFICATION.md for prerequisites and the per-operation baseline.
+/// Functional comparison on private loopback listeners. Each case owns a
+/// temporary directory and fresh processes. One ephemeral token per suite.
+/// Only synthetic audio, files and virtual outputs are used. The complete run
+/// checks the reference responses and continuity after recording all cases.
+struct Pair {
+  records : Map[(String, String), Json]
+  reference : String
+  cpp : String
+  path : String
+  server : String
+  speaker : String
+  work : String
+  token : String
+}
+
+///|
+struct Sender {
+  pair : Pair
+  port : Int32
+  name : String
+  path : String
+  work : String
+}
+
+///|
+fn field(value : Json, key : String) -> Json {
+  if value is Object(obj) {
+    obj.get_or_default(key, Json::null())
+  } else {
+    Json::null()
+  }
+}
+
+///|
+fn select(value : Json, keys : Array[String]) -> Json {
+  let out : Map[String, Json] = Map([])
+  for key in keys {
+    if value is Object(obj) && obj.get(key) is Some(entry) {
+      out[key] = entry
+    }
+  }
+  Json::object(out)
+}
+
+///|
+fn Sender::log(self : Sender, check : String, data : Json) -> Unit {
+  let record : Json = { "sender": self.name, "case": check, "result": data }
+  self.pair.records[(self.name, check)] = data
+  println(record.stringify())
+}
+
+///|
+async fn Sender::request(
+  self : Sender,
+  meth : @http.RequestMethod,
+  path : String,
+  body? : Json,
+  idem? : String,
+  rev? : String,
+) -> (Int32, Json) {
+  let headers : Map[@http.CaseInsensitiveString, String] = {
+    "Authorization": "Bearer " + self.pair.token,
+    "Content-Type": "application/json",
+  }
+  if idem is Some(s) {
+    headers["Idempotency-Key"] = s
+  }
+  if rev is Some(s) {
+    headers["If-Match"] = s
+  }
+  let url = "http://127.0.0.1:\{self.port}" + path
+  let (res, data) = @async.with_timeout(5000, () => {
+    @http.request(
+      url,
+      meth,
+      headers,
+      if body is Some(v) {
+        v.stringify()
+      } else {
+        ""
+      },
+    )
+  })
+  if path.has_suffix("/artwork") && res.code == 200 {
+    return (res.code, Json("binary/" + data.binary().length().to_string()))
+  }
+  let parsed = data.json() catch {
+    _ =>
+      if data.text().length() <= 120 {
+        Json(data.text().trim().to_owned())
+      } else {
+        Json("text or HTML")
+      }
+  }
+  (res.code, parsed)
+}
+
+///|
+async fn Sender::snap(self : Sender) -> Json {
+  let (code, data) = self.request(Get, "/api/v1/snapshot")
+  guard code == 200 else { fail("snapshot HTTP \{code}") }
+  data
+}
+
+///|
+async fn Sender::peer(self : Sender, id : String) -> Json {
+  field(field(self.snap(), "speakers"), id)
+}
+
+///|
+async fn Sender::status(self : Sender, id : String) -> Json {
+  let snap = self.snap()
+  let spk = field(field(snap, "speakers"), id)
+  let gid = if field(spk, "group_id") is String(g) { g } else { "" }
+  let room = field(field(snap, "groups"), gid)
+  {
+    "rev": field(snap, "revision"),
+    "speaker": select(spk, [
+      "online", "volume", "muted", "channel_role", "acoustic_delay_us", "state",
+      "codec", "roles",
+    ]),
+    "room": select(room, ["playback_state", "position_ms", "volume", "muted"]),
+    "in_target": Json(gid == "study"),
+  }
+}
+
+///|
+async fn Sender::check(
+  self : Sender,
+  label : String,
+  meth : @http.RequestMethod,
+  path : String,
+  body? : Json,
+  idem? : String,
+  rev? : String,
+) -> Unit {
+  let (status, value) = self.request(meth, path, body?, idem?, rev?)
+  let event = field(value, "event")
+  self.log(label, {
+    "status": status,
+    "reply": select(value, ["code", "revision", "idempotent_replay", "status"]),
+    "event": field(event, "type"),
+    "text": if value is String(s) {
+      Json(s)
+    } else {
+      Json::null()
+    },
+  })
+}
+
+///|
+async fn Pair::run_case(
+  self : Pair,
+  rust : Bool,
+  label : String,
+  action : async (Sender) -> Unit,
+  audio? : String,
+  previous? : String,
+) -> Unit {
+  let name = if rust { "Rust" } else { "moonplay" }
+  let work = self.work + "/" + label + "-" + name
+  @fs.mkdir(work)
+  let sock = @socket.TcpServer(@socket.Addr::parse("127.0.0.1:0"))
+  let port = sock.addr.port()
+  sock.close()
+  let server : Sender = {
+    port,
+    work,
+    name,
+    path: if rust {
+      self.path
+    } else {
+      "/moonplay"
+    },
+    pair: self,
+  }
+  let state = if previous is Some(dir) {
+    self.work + "/" + dir + "-" + name + "/rooms.json"
+  } else {
+    work + "/rooms.json"
+  }
+  let args = if rust {
+    [
+      "-bind-ip",
+      "127.0.0.1",
+      "-port",
+      port.to_string(),
+      "-control-token",
+      self.token,
+      "-device-token",
+      self.token,
+      "-no-mdns",
+      "-udp-sync",
+      "-daemon",
+      "-trusted-devices-path",
+      work + "/trusted.json",
+      "-multiroom-state",
+      state,
+      "-test-sample-rate",
+      "48000",
+      "-test-channels",
+      "2",
+    ]
+  } else {
+    [port.to_string(), "0"]
+  }
+  if rust && label == "catalog" {
+    args.push("-library-root")
+    args.push(self.work + "/library")
+    args.push("-library-index")
+    args.push(work + "/index.json")
+  }
+  if audio is Some(file) {
+    if rust {
+      args.push("-audio")
+    }
+    args.push(file)
+  }
+  @async.with_task_group() <| group => {
+    let proc = @process.spawn(
+      group,
+      if rust {
+        self.reference
+      } else {
+        self.server
+      },
+      args,
+      no_wait=true,
+      cwd=work,
+      inherit_env=false,
+      extra_env={
+        "PATH": @env.get_env_var("PATH").unwrap_or("/usr/bin:/bin"),
+        "HOME": work,
+        "MOONPLAY_STATE_FILE": state,
+        "MOONPLAY_CONTROL_TOKEN": self.token,
+        "MOONPLAY_DEVICE_TOKEN": self.token,
+      },
+      stderr=@process.redirect_to_file(work + "/sender.err"),
+      stdout=@process.redirect_to_file(work + "/sender.out"),
+    )
+    for _ in 0..<150 {
+      if proc.try_wait() is Some(exit) {
+        if label.has_prefix("input-") || label.has_prefix("reload-") {
+          let err = @fs.read_file(work + "/sender.err").text()
+          let reason = if err.contains("state version or audio input mismatch") {
+            "state/input mismatch"
+          } else if err.contains("@fs.open") {
+            "file open"
+          } else if err.contains("WAV") || err.contains("RIFF") {
+            "WAV reader"
+          } else {
+            "startup"
+          }
+          server.log(label, {
+            "started": false,
+            "exit": exit,
+            "failure": reason,
+          })
+          return
+        }
+        fail("\{name} / \{label} sender process exited \{exit}")
+      }
+      let ready = try {
+        ignore(server.snap())
+        true
+      } catch {
+        error => {
+          if @async.is_being_cancelled() {
+            raise error
+          }
+          false
+        }
+      }
+      if ready {
+        action(server)
+        return
+      }
+      @async.sleep(30)
+    }
+    fail("sender did not start")
+  }
+}
+
+///|
+async fn Sender::controls(self : Sender) -> Unit {
+  let snap = self.snap()
+  guard field(snap, "default_group_id") is String(gid) else {
+    fail("missing default room")
+  }
+  let room = field(field(snap, "groups"), gid)
+  self.log("initial", {
+    "default_is_literal": Json(gid == "default"),
+    "room": select(room, [
+      "name", "playback_state", "position_ms", "volume", "muted", "play_ahead_ms",
+      "duration_ms", "seekable", "current_metadata",
+    ]),
+  })
+  for
+    (label, path) in [
+      ("snapshot", "/api/v1/snapshot"),
+      ("health", "/healthz"),
+      ("ui", "/ui"),
+      ("diagnostics", "/api/v1/diagnostics"),
+      ("security", "/api/v1/security"),
+      ("library", "/api/v1/library/tracks"),
+      ("loudness", "/api/v1/library/loudness/status"),
+      ("playlists", "/api/v1/playlists"),
+    ] {
+    self.check(label, Get, path)
+  }
+  let base = "/api/v1/groups/" + gid
+  let control = base + "/control"
+  let create : Json = { "id": "study", "name": "Study" }
+  self.check("create", Post, "/api/v1/groups", body=create, idem="create-study")
+  self.check(
+    "retry-create",
+    Post,
+    "/api/v1/groups",
+    body=create,
+    idem="create-study",
+  )
+  self.check("rename", Patch, "/api/v1/groups/study", body={ "name": "Studio" })
+  self.check("members", Put, "/api/v1/groups/study/members", body={
+    "members": ["s1", "s2"],
+  })
+  self.check(
+    "stale",
+    Post,
+    control,
+    body={ "command": "pause" },
+    rev="\"99999\"",
+  )
+  self.check("set-volume", Post, control, body={
+    "command": "volume",
+    "volume": 40,
+  })
+  for i in 1..<3 {
+    self.check(
+      "idem-\{i}",
+      Post,
+      control,
+      body={ "command": "volume_relative", "volume_relative": 5 },
+      idem="same-step",
+    )
+    let s = self.snap()
+    let current = field(field(s, "groups"), gid)
+    self.log("volume-\{i}", {
+      "volume": field(current, "volume"),
+      "rev": field(s, "revision"),
+    })
+  }
+  for
+    i, cmd in [
+      "pause", "play", "stop", "play", "mute", "unmute", "toggle_mute", "repeat_one",
+      "shuffle", "next",
+    ] {
+    self.check(
+      if i == 3 {
+        "control-replay"
+      } else {
+        "control-" + cmd
+      },
+      Post,
+      control,
+      body={ "command": cmd },
+    )
+  }
+  self.check("seek", Post, control, body={
+    "command": "seek",
+    "position_ms": 3210,
+  })
+  self.check("seek-relative", Post, control, body={
+    "command": "seek_relative",
+    "position_ms": -210,
+  })
+  self.check("dsp", Patch, base, body={
+    "dsp": { "gain_db": -2, "crossfade_ms": 300 },
+  })
+  self.check("stereo", Put, "/api/v1/groups/study/stereo-pair", body={
+    "left_speaker_id": "s1",
+    "right_speaker_id": "s2",
+  })
+  self.check("swap-pair", Post, "/api/v1/groups/study/stereo-pair/swap", body={})
+  self.check("clear-pair", Delete, "/api/v1/groups/study/stereo-pair")
+  self.check("topology", Put, "/api/v1/topology", body={
+    "topology": { "study": ["s2", "s1"] },
+  })
+  let track : Json = { "kind": "file", "uri": self.pair.work + "/song.wav" }
+  self.check("playlist-put", Put, "/api/v1/playlists/album", body={
+    "tracks": [track, track],
+    "repeat": "all",
+  })
+  self.check("playlist-delete", Delete, "/api/v1/playlists/album")
+  self.check("queue-append", Post, base + "/queue", body={
+    "command": "append",
+    "tracks": [track],
+  })
+  self.check("patch-source", Patch, base, body={ "source": track })
+  self.check("clear-members", Put, "/api/v1/groups/study/members", body={
+    "members": [],
+  })
+  self.check("delete", Delete, "/api/v1/groups/study")
+}
+
+///|
+async fn Sender::transition(self : Sender, op : String) -> Unit {
+  let root = "/api/v1/groups"
+  guard field(self.snap(), "default_group_id") is String(gid) else {
+    fail("no room")
+  }
+  let base = root + "/" + gid
+  if op == "next" || op == "auto" {
+    let first = if op == "auto" { "/short.wav" } else { "/song.wav" }
+    self.check(op + "-setup", Patch, base, body={
+      "playlist": {
+        "tracks": [
+          { "kind": "file", "uri": self.pair.work + first },
+          { "kind": "file", "uri": self.pair.work + "/other.wav" },
+        ],
+        "repeat": "off",
+      },
+      "playback_state": "playing",
+    })
+  }
+  if op == "move" {
+    self.check(op + "-setup", Post, root, body={
+      "id": "study",
+      "playback_state": "playing",
+    })
+  }
+  @async.with_task_group() <| group => {
+    let out = self.work + "/receiver"
+    let cpp_out = self.work + "/cpp"
+    let pcm = self.work + "/player.pcm"
+    let player = @process.spawn(
+      group,
+      self.pair.speaker,
+      ["127.0.0.1", self.port.to_string(), "0", pcm, "16", "newspk"],
+      cwd=self.work,
+      inherit_env=false,
+      extra_env={
+        "PATH": @env.get_env_var("PATH").unwrap_or("/usr/bin:/bin"),
+        "HOME": self.work,
+        "MOONPLAY_WS_PATH": self.path,
+        "MOONPLAY_DEVICE_TOKEN": self.pair.token,
+        "MOONPLAY_RETRIES": "-1",
+      },
+      stderr=@process.redirect_to_file(out + ".err"),
+      stdout=@process.redirect_to_file(out + ".out"),
+      no_wait=true,
+    )
+    let client = @process.spawn(
+      group,
+      self.pair.cpp,
+      [
+        "--url",
+        "ws://127.0.0.1:\{self.port}" + self.path,
+        "--client-id",
+        "refspk",
+        "--sink",
+        "virtual",
+        "--listen-port",
+        "0",
+        "--codec",
+        "pcm",
+        "--log-level",
+        "error",
+        "--duration-sec",
+        "6",
+        "--token",
+        self.pair.token,
+        "--stats-json",
+        cpp_out + ".json",
+      ],
+      cwd=self.work,
+      inherit_env=false,
+      extra_env={
+        "HOME": self.work,
+        "PATH": @env.get_env_var("PATH").unwrap_or("/usr/bin:/bin"),
+      },
+      stderr=@process.redirect_to_file(cpp_out + ".err"),
+      stdout=@process.redirect_to_file(cpp_out + ".out"),
+      no_wait=true,
+    )
+    for _ in 0..<80 {
+      if self.peer("newspk") is { "online": true, .. } &&
+        self.peer("refspk") is { "online": true, .. } {
+        break
+      }
+      @async.sleep(40)
+    }
+    guard self.peer("newspk") is { "online": true, .. } &&
+      self.peer("refspk") is { "online": true, .. } else {
+      fail("both players must be online before a transition")
+    }
+    @async.sleep(1350)
+    let initial_bytes = @fs.file_size(pcm)
+    guard initial_bytes > 0L else { fail("no PCM before operation") }
+    self.log("before-" + op + "-new", self.status("newspk"))
+    self.log("before-" + op + "-cpp", self.status("refspk"))
+    if op == "auto" {
+      let room = field(field(self.snap(), "groups"), gid)
+      self.log(
+        "auto-index-before",
+        select(field(room, "playlist"), ["current_index"]),
+      )
+    } else if op == "next" {
+      self.check(op, Post, base + "/control", body={ "command": "next" })
+    } else if op == "resume" {
+      self.check("live-pause", Post, base + "/control", body={
+        "command": "pause",
+      })
+      @async.sleep(350)
+      self.log("during-pause", self.status("newspk"))
+      self.check("live-play", Post, base + "/control", body={
+        "command": "play",
+      })
+      @async.sleep(650)
+      self.check("live-seek", Post, base + "/control", body={
+        "command": "seek",
+        "position_ms": 10000,
+      })
+    } else if op == "replace" {
+      self.check(op, Patch, base, body={
+        "source": { "kind": "file", "uri": self.pair.work + "/other.wav" },
+        "playback_state": "playing",
+      })
+    } else {
+      self.check(op, Put, root + "/study/members", body={
+        "members": ["newspk", "refspk"],
+      })
+    }
+    @async.sleep(2000)
+    if op == "auto" || op == "next" {
+      let room = field(field(self.snap(), "groups"), gid)
+      self.log(
+        op + "-index-after",
+        select(field(room, "playlist"), ["current_index"]),
+      )
+    }
+    self.log("after-" + op + "-new", self.status("newspk"))
+    self.log("after-" + op + "-cpp", self.status("refspk"))
+    let mid_bytes = @fs.file_size(pcm)
+    @async.sleep(450)
+    let last_bytes = @fs.file_size(pcm)
+    let exit = player.try_wait()
+    self.log(op + "-process", {
+      "pcm_at_command": Json(initial_bytes),
+      "pcm_at_check": Json(mid_bytes),
+      "bytes_next_450_ms": Json(last_bytes - mid_bytes),
+      "exit": if exit is Some(v) {
+        Json(v)
+      } else {
+        Json("still running")
+      },
+      "output": if exit is Some(_) {
+        Json(@fs.read_file(out + ".out").text())
+      } else {
+        Json::null()
+      },
+      "stderr_bytes": Json(@fs.file_size(out + ".err")),
+    })
+    assert_eq(@async.with_timeout(10000, () => client.wait()), 0)
+    self.log(
+      op + "-cpp-stats",
+      select(@fs.read_file(cpp_out + ".json").json(), [
+        "played_frames", "stream_starts", "underruns", "stream_ends",
+      ]),
+    )
+  }
+}
+
+///|
+async fn Sender::hello(
+  self : Sender,
+  id : String,
+  roles : Array[String],
+  commands : Array[String],
+  channels~ : Int32 = 2,
+  rate~ : Int32 = 48000,
+) -> (@websocket.Conn, Json) {
+  let url = "ws://127.0.0.1:\{self.port}" + self.path
+  let ws = @websocket.connect(url, headers={
+    "Authorization": "Bearer " + self.pair.token,
+  })
+  errdefer ws.close()
+  let hello : Json = {
+    "type": "client/hello",
+    "payload": {
+      "client_id": id,
+      "name": "Test Player",
+      "version": 1,
+      "supported_roles": Json(roles),
+      "player@v1_support": {
+        "supported_formats": [
+          {
+            "codec": "pcm",
+            "sample_rate": rate,
+            "channels": channels,
+            "bit_depth": 16,
+          },
+        ],
+        "buffer_capacity": 1048576,
+        "supported_commands": Json(commands),
+      },
+    },
+  }
+  ws.send_text(hello.stringify())
+  let msg = @async.with_timeout(2500, () => ws.recv().read_all().json())
+  (ws, field(msg, "payload"))
+}
+
+///|
+async fn Sender::hello_compare(self : Sender) -> Unit {
+  let roles = [
+    "player@v1", "controller@v1", "metadata@v1", "artwork@v1", "color@v1", "visualizer@v1",
+  ]
+  let cmds = ["volume", "mute", "set_acoustic_delay", "set_channel_role"]
+  self.check("trust", Post, "/api/v1/security/trusted-devices", body={
+    "client_id": "rich",
+    "name": "Test Player",
+    "trust_level": "native",
+  })
+  for
+    (id, rs, ch, rate) in [
+      ("rich", roles, 2, 48000),
+      ("display", ["metadata@v1"], 2, 48000),
+      ("mono", ["player@v1"], 1, 48000),
+      ("32k", ["player@v1"], 2, 32000),
+    ] {
+    let (ws, reply) = self.hello(id, rs, cmds, channels=ch, rate~)
+    defer ws.close()
+    self.log(
+      "hello-" + id,
+      select(reply, ["active_roles", "code", "connection_reason"]),
+    )
+    if id == "rich" && field(reply, "active_roles") is Array(_) {
+      let pause : Json = {
+        "type": "client/command",
+        "payload": { "controller": { "command": "pause" } },
+      }
+      ws.send_text(pause.stringify())
+      @async.sleep(300)
+      self.log("button-pause", self.status(id))
+      let play : Json = {
+        "type": "client/command",
+        "payload": { "controller": { "command": "play" } },
+      }
+      ws.send_text(play.stringify())
+      @async.sleep(160)
+      self.log("button-play", self.status(id))
+    }
+    if (id == "mono" || id == "32k") && field(reply, "active_roles") is Array(_) {
+      let format = @async.with_timeout_opt(1100, () => {
+        for ;; {
+          let msg = ws.recv()
+          let data = msg.read_all()
+          if msg.kind is Text &&
+            data.json()
+            is { "type": "stream/start", "payload": { "player": p, .. }, .. } {
+            break select(p, ["channels", "codec", "sample_rate", "bit_depth"])
+          }
+        }
+      })
+      self.log("start-" + id, format.unwrap_or(Json::null()))
+    }
+  }
+  let (only, reply) = self.hello("volume-only", ["player@v1"], ["volume"])
+  defer only.close()
+  guard field(reply, "active_roles") is Array(_) else {
+    fail("player not accepted")
+  }
+  @async.sleep(90)
+  self.check(
+    "unsupported-channel",
+    Post,
+    "/api/v1/speakers/volume-only/control",
+    body={ "command": "set_channel_role", "channel_role": "left" },
+  )
+  self.log("displayed-channel", self.status("volume-only"))
+  let (again, second) = self.hello("volume-only", ["player@v1"], ["volume"])
+  defer again.close()
+  self.log("same-id", select(second, ["active_roles", "code"]))
+  self.check("revoke", Delete, "/api/v1/security/trusted-devices/rich")
+}
+
+///|
+async fn Sender::rejoin(self : Sender) -> Unit {
+  let id = "rejoining"
+  let cmds = ["volume", "mute", "set_acoustic_delay", "set_channel_role"]
+  for pass in 1..<3 {
+    let (ws, reply) = self.hello(id, ["player@v1"], cmds)
+    defer ws.close()
+    guard field(reply, "active_roles") is Array(_) else {
+      fail("player not accepted")
+    }
+    @async.sleep(140)
+    self.log("join-\{pass}", self.status(id))
+    if pass == 1 {
+      let path = "/api/v1/speakers/" + id + "/control"
+      self.check("left-ok", Post, path, body={
+        "command": "set_channel_role",
+        "channel_role": "left",
+      })
+      self.check("delay-ok", Post, path, body={
+        "command": "set_acoustic_delay",
+        "acoustic_delay_us": 15000,
+      })
+      self.check("vol-ok", Post, path, body={
+        "command": "volume",
+        "volume": 33,
+      })
+      let report : Json = {
+        "type": "client/state",
+        "payload": {
+          "available": true,
+          "player": {
+            "state": "synchronized",
+            "volume": 33,
+            "muted": false,
+            "acoustic_delay_us": 15000,
+          },
+        },
+      }
+      ws.send_text(report.stringify())
+      @async.sleep(850)
+      self.log("before-offline", self.status(id))
+      ws.send_text(
+        "{\"type\":\"client/goodbye\",\"payload\":{\"reason\":\"shutdown\"}}",
+      )
+      ws.send_close() catch {
+        e => if @async.is_being_cancelled() { raise e }
+      }
+      ws.close()
+      for _ in 0..<100 {
+        if !(self.peer(id) is { "online": true, .. }) {
+          break
+        }
+        @async.sleep(20)
+      }
+      @async.sleep(120)
+      guard !(self.peer(id) is { "online": true, .. }) else {
+        fail("disconnect still pending")
+      }
+      self.log("offline", self.status(id))
+      let snap = self.snap()
+      guard field(snap, "default_group_id") is String(gid) else {
+        fail("missing default")
+      }
+      self.log(
+        "offline-room",
+        select(field(field(snap, "groups"), gid), [
+          "position_ms", "playback_state", "volume",
+        ]),
+      )
+    } else {
+      let applied : Array[Json] = []
+      ignore(
+        @async.with_timeout_opt(250, () => {
+          while applied.length() < 6 {
+            let msg = ws.recv()
+            let data = msg.read_all()
+            if msg.kind is Text &&
+              data.json()
+              is {
+                "type": "server/command",
+                "payload": { "player": cmd, .. },
+                ..
+              } {
+              applied.push(
+                select(cmd, [
+                  "command", "channel_role", "acoustic_delay_us", "volume", "mute",
+                ]),
+              )
+            }
+          }
+        }),
+      )
+      self.log("on-reconnect", Json::array(applied))
+    }
+  }
+}
+
+///|
+async fn Sender::events(self : Sender) -> Unit {
+  self.check("before-subscribe", Post, "/api/v1/groups", body={ "id": "first" })
+  let url = "ws://127.0.0.1:\{self.port}/api/v1/events?after_revision=0"
+  let ws = @websocket.connect(url, headers={
+    "Authorization": "Bearer " + self.pair.token,
+  }) catch {
+    @websocket.HandshakeRejected(_, response) => {
+      self.log("events", { "status": response.code })
+      return
+    }
+    e => raise e
+  }
+  defer ws.close()
+  self.check("after-subscribe", Post, "/api/v1/groups", body={ "id": "second" })
+  let got : Array[Json] = []
+  ignore(
+    @async.with_timeout_opt(800, () => {
+      while got.length() < 2 {
+        let body = ws.recv().read_all().json()
+        got.push(select(body, ["type", "revision", "group_id"]))
+      }
+    }),
+  )
+  self.log("events", { "status": 101, "messages": Json::array(got) })
+}
+
+///|
+async fn Sender::member_ids(self : Sender) -> Unit {
+  let very_long = "x".repeat(129)
+  let (space, a) = self.hello(" a ", ["player@v1"], ["volume"])
+  defer space.close()
+  let (plain, b) = self.hello("a", ["player@v1"], ["volume"])
+  defer plain.close()
+  let (long, c) = self.hello(very_long, ["player@v1"], ["volume"])
+  defer long.close()
+  @async.sleep(180)
+  self.log("id-logins", {
+    "space": select(a, ["active_roles", "code"]),
+    "plain": select(b, ["active_roles", "code"]),
+    "long": select(c, ["active_roles", "code"]),
+  })
+  self.check("id-trim", Post, "/api/v1/groups", body={
+    "id": "study",
+    "members": [" a "],
+  })
+  self.log("id-space-result", self.status(" a "))
+  self.log("id-plain-result", self.status("a"))
+  self.check("id-length", Post, "/api/v1/groups", body={
+    "id": "long",
+    "members": [very_long],
+  })
+  // If POST rejected the bad member, make sure PUT reaches member
+  // validation on an existing room, not the missing-room branch.
+  if field(field(self.snap(), "groups"), "study") is Null {
+    let (code, _) = self.request(Post, "/api/v1/groups", body={ "id": "study" })
+    assert_eq(code, 201)
+  }
+  self.check("id-trim-put", Put, "/api/v1/groups/study/members", body={
+    "members": [" a "],
+  })
+  self.log("id-space-put", self.status(" a "))
+  self.log("id-plain-put", self.status("a"))
+  self.check("id-length-put", Put, "/api/v1/groups/study/members", body={
+    "members": [very_long],
+  })
+}
+
+///|
+async fn Sender::input(self : Sender, label : String) -> Unit {
+  let capture = self.work + "/audio.pcm"
+  let snap = self.snap()
+  guard field(snap, "default_group_id") is String(gid) else {
+    fail("missing default group")
+  }
+  let room = field(field(snap, "groups"), gid)
+  let out = @shell.Cmd(
+    self.pair.speaker,
+    ["127.0.0.1", self.port.to_string(), "12", capture, "16", "probe"],
+    cwd=self.work,
+    inherit_env=false,
+    env={
+      "MOONPLAY_DEVICE_TOKEN": self.pair.token,
+      "MOONPLAY_WS_PATH": self.path,
+      "MOONPLAY_RETRIES": "0",
+      "MOONPLAY_AUDIO_LATENCY_US": "0",
+    },
+  ).output(timeout_ms=9500)
+  out.check()
+  let pcm = @fs.read_file(capture).binary()
+  guard pcm.length() > 0 && out.stdout().contains("chunks=12 ") else {
+    fail(label + " incomplete PCM capture")
+  }
+  self.log(label, {
+    "started": true,
+    "duration_ms": field(room, "duration_ms"),
+    "received_bytes": Json(pcm.length()),
+    "nonzero": Json(pcm != Bytes::make(pcm.length(), 0)),
+  })
+}
+
+///|
+/// Two 500 ms stereo silence frames at 48 kHz. Each frame carries the
+/// high-bit special-frame flag and CRC32(96000 zero bytes) >> 1.
+fn ape_silence() -> Bytes {
+  let b = @buffer.Buffer(capacity=116)
+  b.write_bytesview(b"MAC ")
+  b.write_int_le(3990)
+  for n in [52, 24, 8, 0, 32, 0, 0] {
+    b.write_int_le(n)
+  }
+  b.write_bytesview(Bytes::make(16, 0))
+  for n in [2000, 24000, 24000, 2] {
+    b.write_int_le(n)
+  }
+  b.write_int16_le(16)
+  b.write_int16_le(2)
+  b.write_int_le(48000)
+  b.write_int_le(84)
+  b.write_int_le(100)
+  for _ in 0..<2 {
+    b.write_uint_le(0xaf2f0e33U)
+    b.write_int_le(3)
+    b.write_int64_le(0L)
+  }
+  b.to_bytes()
+}
+
+///|
+/// ~1.1 seconds of raw stereo DSD64. Alternating high/low pulse densities
+/// produce a 551.25 Hz square wave. DSF blocks channels, DFF interleaves.
+fn dsd_fixture(dsf : Bool) -> Bytes {
+  let rate = 2822400
+  let per_channel = 96 * 4096
+  let len = (per_channel * 2).to_int64()
+  let b = @buffer.Buffer(capacity=per_channel * 2 + 128)
+  if dsf {
+    b.write_bytesview(b"DSD ")
+    b.write_int64_le(28L)
+    b.write_int64_le(92L + len)
+    b.write_int64_le(0L)
+    b.write_bytesview(b"fmt ")
+    b.write_int64_le(52L)
+    for n in [1, 0, 2, 2, rate, 1] {
+      b.write_int_le(n)
+    }
+    b.write_int64_le(len * 4L)
+    b.write_int_le(4096)
+    b.write_int_le(0)
+    b.write_bytesview(b"data")
+    b.write_int64_le(12L + len)
+  } else {
+    let prop = @buffer.Buffer()
+    prop.write_bytesview(b"SND FS  ")
+    prop.write_int64_be(4L)
+    prop.write_int_be(rate)
+    prop.write_bytesview(b"CHNL")
+    prop.write_int64_be(10L)
+    prop.write_bytesview(b"\x00\x02SLFTSRGTCMPR")
+    prop.write_int64_be(20L)
+    prop.write_bytesview(b"DSD \x0enot compressed\x00")
+    let data = prop.to_bytes()
+    b.write_bytesview(b"FRM8")
+    b.write_int64_be(44L + data.length().to_int64() + len)
+    b.write_bytesview(b"DSD FVER")
+    b.write_int64_be(4L)
+    b.write_int_be(0x01050000)
+    b.write_bytesview(b"PROP")
+    b.write_int64_be(data.length().to_int64())
+    b.write_bytesview(data)
+    b.write_bytesview(b"DSD ")
+    b.write_int64_be(len)
+  }
+  for i in 0..<(per_channel * 2) {
+    let pos = if dsf { i / 8192 * 4096 + i % 4096 } else { i / 2 }
+    b.write_byte(if pos % 640 < 320 { 0x97 } else { 0x68 })
+  }
+  b.to_bytes()
+}
+
+///|
+async fn Pair::sources(self : Pair, song : String) -> Unit {
+  for
+    (label, codec, ext, rate) in [
+      ("wav16", "pcm_s16le", "wav", "48000"),
+      ("wav24", "pcm_s24le", "wav", "48000"),
+      ("wav32", "pcm_s32le", "wav", "48000"),
+      ("wav-float", "pcm_f32le", "wav", "48000"),
+      ("wav-32khz", "pcm_s16le", "wav", "32000"),
+      ("flac", "flac", "flac", "48000"),
+      ("mp3", "libmp3lame", "mp3", "48000"),
+      ("aac", "aac", "m4a", "48000"),
+      ("alac", "alac", "m4a", "48000"),
+      ("aiff", "pcm_s16be", "aiff", "48000"),
+      ("vorbis", "vorbis", "ogg", "48000"),
+      ("opus", "libopus", "ogg", "48000"),
+      ("wma", "wmav2", "wma", "48000"),
+    ] {
+    let file = self.work + "/" + label + "." + ext
+    @shell.Cmd("ffmpeg", [
+      "-v", "error", "-i", song, "-t", "8", "-ar", rate, "-c:a", codec, "-strict",
+      "experimental", file,
+    ]).run()
+    let key = "input-" + label
+    for rust in [true, false] {
+      self.run_case(rust, key, s => s.input(key), audio=file)
+    }
+  }
+  for ext in ["dsf", "dff", "ape"] {
+    let file = self.work + "/sample." + ext
+    @fs.write_file(
+      file,
+      if ext == "ape" {
+        ape_silence()
+      } else {
+        dsd_fixture(ext == "dsf")
+      },
+    )
+    let key = "input-" + ext
+    for rust in [true, false] {
+      self.run_case(rust, key, s => s.input(key), audio=file)
+    }
+  }
+  // Some FFmpeg distributions decode APE but have no encoder. A standalone
+  // encoder lets us check real audio in addition to special silence frames.
+  if @env.get_env_var("MOONPLAY_MAC_ENCODER") is Some(encoder) {
+    let file = self.work + "/audible.ape"
+    @shell.Cmd(encoder, [self.work + "/wav16.wav", file, "-c2000"])
+    .output(timeout_ms=15000)
+    .check()
+    for rust in [true, false] {
+      self.run_case(
+        rust,
+        "input-ape-tone",
+        s => s.input("input-ape-tone"),
+        audio=file,
+      )
+    }
+  }
+}
+
+///|
+fn env_value(name : String) -> String raise {
+  guard @env.get_env_var(name) is Some(s) && !s.is_empty() else {
+    fail("missing environment variable \{name}")
+  }
+  s
+}
+
+///|
+/// Generate only microphone data. The reference, delayed speaker (18 ms),
+/// and tail reference are a model, not an acoustic measurement.
+fn recording() -> Bytes {
+  let sr = 48000
+  let count = sr * 5
+  let output = @buffer.Buffer(capacity=count * 2 + 44)
+  output.write_bytesview(b"RIFF")
+  output.write_int_le(36 + count * 2)
+  output.write_bytesview(b"WAVEfmt ")
+  output.write_int_le(16)
+  output.write_int16_le(1)
+  output.write_int16_le(1)
+  output.write_int_le(sr)
+  output.write_int_le(sr * 2)
+  output.write_int16_le(2)
+  output.write_int16_le(16)
+  output.write_bytesview(b"data")
+  output.write_int_le(2 * count)
+  let scale = 2.0 * @math.PI * 600.0 * 0.15 / @math.ln(10.0)
+  let samples = Array::make(count, 0)
+  for offset in [800, 2018, 3200] {
+    for i in 0..<7200 {
+      let window = 0.5 *
+        (1.0 - @math.cos(2.0 * @math.PI * i.to_double() / 7199.0))
+      let phase = scale * (@math.pow(10.0, i.to_double() / 7200.0) - 1.0)
+      samples[48 * offset + i] = (13000.0 * window * @math.sin(phase))
+        .round()
+        .to_int()
+    }
+  }
+  for n in samples {
+    output.write_byte(n.to_byte())
+    output.write_byte((n >> 8).to_byte())
+  }
+  output.to_bytes()
+}
+
+///|
+async fn Sender::managed(self : Sender) -> Unit {
+  let commands = [
+    "volume", "mute", "set_channel_role", "set_acoustic_delay", "set_room_eq",
+  ]
+  let (a, _) = self.hello("room-a", ["player@v1"], commands)
+  defer a.close()
+  let (b, _) = self.hello("room-b", ["player@v1"], commands)
+  defer b.close()
+  @async.sleep(150)
+  guard field(self.snap(), "default_group_id") is String(id) else {
+    fail("missing group")
+  }
+  let target = "/api/v1/speakers/room-a"
+  let eq = target + "/room-eq"
+  self.check("eq-set", Put, eq, body={ "enabled": true, "preamp_db": -1.5 })
+  self.check("eq-get", Get, eq)
+  self.check("eq-delete", Delete, eq)
+  self.check("role-set", Put, target + "/channel-role", body={
+    "channel_role": "left",
+  })
+  let room = "/api/v1/groups/" + id
+  self.check("batch-control", Post, room + "/speaker-control", body={
+    "command": "volume",
+    "volume": 51,
+  })
+  let cal = room + "/calibration/"
+  let (status, plan) = self.request(Post, cal + "start", body={})
+  self.log("cal-start", {
+    "status": status,
+    "plan": select(plan, ["sample_rate", "probe_duration_ms", "slot_spacing_ms"]),
+  })
+  let session = if field(plan, "session_id") is String(s) {
+    s
+  } else {
+    "calibration"
+  }
+  let (code, result) = self.request(Post, cal + "analyze", body={
+    "session_id": session,
+    "audio_base64": @base64.encode(recording(), padding=true),
+    "format": "wav",
+  })
+  self.log("cal-analyze", {
+    "status": code,
+    "report": select(result, ["code", "quality_passed", "speakers"]),
+  })
+  self.check("cal-apply", Post, cal + "apply", body={ "session_id": session })
+  self.check("switch-group", Post, target + "/switch-group", body={})
+}
+
+///|
+async fn Sender::identify(self : Sender) -> Unit {
+  let (ws, _) = self.hello("locate", ["player@v1"], ["volume"])
+  defer ws.close()
+  @async.sleep(100)
+  self.check("identify", Post, "/api/v1/speakers/locate/identify", body={})
+}
+
+///|
+async fn Sender::catalog(self : Sender) -> Unit {
+  let lib = "/api/v1/library"
+  self.check("refresh", Post, lib + "/refresh", body={})
+  self.check("loudness-scan", Post, lib + "/loudness/scan", body={})
+  let (status, listing) = self.request(Get, lib + "/tracks?limit=1")
+  self.log("library-query", {
+    "status": status,
+    "total": field(listing, "total"),
+  })
+  let cover = match listing {
+    { "tracks": [{ "artwork_url": String(url), .. }, ..], .. } if url.has_prefix(
+        "/api/v1/library/tracks/",
+      ) => url
+    _ => lib + "/tracks/song/artwork"
+  }
+  self.check("track-artwork", Get, cover)
+  guard field(self.snap(), "default_group_id") is String(id) else {
+    fail("missing group")
+  }
+  self.check("room-artwork", Get, "/api/v1/groups/" + id + "/artwork")
+}
+
+///|
+/// Serve only a synthetic WAV to the two senders over an ephemeral local port.
+async fn Pair::http_source(self : Pair, song : String) -> Unit {
+  let clip = @fs.read_file(song).binary()
+  let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
+  defer server.close()
+  let url = "http://\{server.addr}/test.wav"
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true, () => {
+      server.run_forever(max_connections=4, allow_failure=true) <| ((
+        request,
+        _,
+        conn,
+      ) => {
+        guard request.path == "/test.wav" else {
+          return conn.send_response(404, "Not Found")
+        }
+        conn.send_response(200, "OK", extra_headers={
+          "Content-Type": "audio/wav",
+          "Content-Length": clip.length().to_string(),
+        })
+        if request.meth is Get {
+          conn.write(clip)
+        }
+      })
+    })
+    for rust in [true, false] {
+      self.run_case(rust, "input-http", s => s.input("input-http"), audio=url)
+    }
+  }
+}
+
+///|
+async fn Sender::keep(self : Sender) -> Unit {
+  self.check("save-room", Post, "/api/v1/groups", body={
+    "id": "study",
+    "name": "Study",
+  })
+  self.check("save-members", Put, "/api/v1/groups/study/members", body={
+    "members": ["kept"],
+  })
+  self.check("save-volume", Post, "/api/v1/groups/study/control", body={
+    "command": "volume",
+    "volume": 42,
+  })
+  self.check("save-pause", Post, "/api/v1/groups/study/control", body={
+    "command": "pause",
+  })
+}
+
+///|
+async fn Sender::restored(self : Sender, label : String) -> Unit {
+  let snap = self.snap()
+  let room = field(field(snap, "groups"), "study")
+  guard field(snap, "default_group_id") is String(gid) else { fail("no group") }
+  let src = field(field(field(snap, "groups"), gid), "source")
+  self.log(label, {
+    "started": true,
+    "default_public_source": if field(src, "uri") is String(uri) {
+      if uri.has_suffix("/song.wav") {
+        Json("original")
+      } else if uri.has_suffix("/other.wav") {
+        Json("changed")
+      } else {
+        Json("opaque")
+      }
+    } else {
+      Json::null()
+    },
+    "room": select(room, ["name", "members", "volume", "playback_state"]),
+  })
+}
+
+///|
+async fn Sender::queue(self : Sender) -> Unit {
+  guard field(self.snap(), "default_group_id") is String(gid) else {
+    fail("no room")
+  }
+  let base = "/api/v1/groups/" + gid
+  let a : Json = { "kind": "file", "uri": self.pair.work + "/song.wav" }
+  let b : Json = { "kind": "file", "uri": self.pair.work + "/other.wav" }
+  self.check("playlist-patch", Patch, base, body={
+    "playlist": { "tracks": [a, b], "repeat": "off" },
+  })
+  for
+    cmd in [
+      "repeat_one", "repeat_all", "repeat_off", "shuffle", "unshuffle", "next", "previous",
+    ] {
+    self.check("list-" + cmd, Post, base + "/control", body={ "command": cmd })
+  }
+  let commands : Array[Json] = [
+    { "command": "append", "tracks": [a, b] },
+    { "command": "play_next", "tracks": [a] },
+    { "command": "move", "from_index": 0, "to_index": 1 },
+    { "command": "play_index", "index": 1 },
+    { "command": "remove", "index": 0 },
+    { "command": "clear" },
+  ]
+  for body in commands {
+    guard field(body, "command") is String(cmd) else { fail("no cmd") }
+    self.check("list-" + cmd, Post, base + "/queue", body~)
+  }
+  self.check("second-source", Post, "/api/v1/groups", body={
+    "id": "study",
+    "source": b,
+  })
+  self.check("second-volume", Post, "/api/v1/groups", body={
+    "id": "studio",
+    "volume": 32,
+    "muted": true,
+  })
+  self.check("membership-at-create", Post, "/api/v1/groups", body={
+    "id": "piano",
+    "members": ["guest"],
+  })
+  let rooms = field(self.snap(), "groups")
+  self.log(
+    "source-in-second-group",
+    select(field(field(rooms, "study"), "source"), ["kind"]),
+  )
+  self.log(
+    "volume-in-second-group",
+    select(field(rooms, "studio"), ["volume", "muted"]),
+  )
+  self.log("piano-members", {
+    "members": field(field(rooms, "piano"), "members"),
+  })
+}
+
+///|
+async fn Pair::compare(self : Pair, mode : String) -> Unit {
+  let song = self.work + "/song.wav"
+  @shell.Cmd("ffmpeg", [
+    "-v", "error", "-f", "lavfi", "-i", "sine=frequency=523:duration=30:sample_rate=48000",
+    "-ac", "2", "-metadata", "title=Test Song", song,
+  ]).run()
+  if ["auto", "replace", "next", "all", "controls", "restart"].contains(mode) {
+    @shell.Cmd("ffmpeg", [
+      "-v",
+      "error",
+      "-f",
+      "lavfi",
+      "-i",
+      "sine=frequency=659:duration=30:sample_rate=48000",
+      "-ac",
+      "2",
+      self.work + "/other.wav",
+    ]).run()
+  }
+  if mode == "all" || mode == "auto" {
+    @shell.Cmd("ffmpeg", [
+      "-v",
+      "error",
+      "-i",
+      song,
+      "-t",
+      "2.5",
+      self.work + "/short.wav",
+    ]).run()
+  }
+  for op in ["replace", "next", "auto"] {
+    if mode == op || mode == "all" {
+      self.run_case(
+        true,
+        op,
+        s => s.transition(op),
+        audio=if op == "auto" { self.work + "/short.wav" } else { song },
+      )
+    }
+  }
+  if mode == "inputs" || mode == "all" {
+    self.sources(song)
+    self.http_source(song)
+  }
+  if mode == "api" || mode == "all" {
+    @fs.mkdir(self.work + "/library")
+    let track = self.work + "/library/song.wav"
+    @fs.write_file(track, @fs.read_file(song))
+    @fs.write_file(
+      self.work + "/library/cover.jpg",
+      b"\xff\xd8\xff\xe0sample-jpeg",
+    )
+    for rust in [true, false] {
+      self.run_case(rust, "catalog", s => s.catalog(), audio=track)
+      self.run_case(rust, "managed", s => s.managed(), audio=song)
+      self.run_case(rust, "identify", s => s.identify())
+    }
+  }
+  for rust in [true, false] {
+    if mode == "wire" || mode == "all" {
+      self.run_case(rust, "ids", sender => sender.member_ids())
+      self.run_case(rust, "hello", sender => sender.hello_compare())
+      self.run_case(rust, "events", sender => sender.events())
+      self.run_case(rust, "rejoin", sender => sender.rejoin(), audio=song)
+    }
+    if mode == "controls" || mode == "all" {
+      self.run_case(rust, "controls", sender => sender.controls(), audio=song)
+      self.run_case(rust, "queue", sender => sender.queue(), audio=song)
+    }
+    if mode == "restart" || mode == "all" {
+      self.run_case(rust, "original", s => s.keep(), audio=song)
+      for
+        (key, file) in [
+          ("reload-same", song),
+          ("reload-other", self.work + "/other.wav"),
+        ] {
+        self.run_case(
+          rust,
+          key,
+          s => s.restored(key),
+          audio=file,
+          previous="original",
+        )
+      }
+    }
+    for op in ["move", "resume"] {
+      if mode == op || mode == "all" {
+        self.run_case(rust, op, s => s.transition(op), audio=song)
+      }
+    }
+  }
+}
+
+///|
+async fn main {
+  let work = @fs.tmpdir(prefix="moonplay-parity")
+  defer @fs.rmdir(work, recursive=true)
+  let dist = @fs.realpath("_build/native/release/build") + "/"
+  let pair : Pair = {
+    records: Map([]),
+    reference: @fs.realpath(env_value("MOONPLAY_REFERENCE_RUST")),
+    cpp: @fs.realpath(env_value("MOONPLAY_REFERENCE_CPP")),
+    path: env_value("MOONPLAY_REFERENCE_PATH"),
+    speaker: dist + "speaker/cmd/cmd.exe",
+    server: dist + "server/cmd/cmd.exe",
+    work,
+    token: @base64.encode(@env.rand(24).unwrap(), url_safe=true),
+  }
+  let mode = @env.args().get(1).unwrap_or("all")
+  guard [
+    "all", "api", "inputs", "wire", "move", "controls", "replace", "next", "restart",
+    "resume", "auto",
+  ].contains(mode) else {
+    fail(
+      "choose all, api, inputs, wire, move, controls, replace, next, auto, restart or resume",
+    )
+  }
+  @async.with_timeout(300000, () => pair.compare(mode))
+  if mode == "all" {
+    pair.verify()
+  }
+}
+
+///|
+/// Hold the original status code fixed too, so two failing implementations
+/// cannot accidentally satisfy the comparison.
+fn Pair::verify(self : Pair) -> Unit raise {
+  fn get(sender : String, check : String) -> Json raise {
+    guard self.records.get((sender, check)) is Some(value) else {
+      fail("missing \{sender} observation \{check}")
+    }
+    value
+  }
+  fn current(key : String) -> Json raise {
+    get("moonplay", key)
+  }
+  let requests = [
+    ("snapshot", 200),
+    ("diagnostics", 200),
+    ("security", 200),
+    ("trust", 201),
+    ("revoke", 204),
+    ("library-query", 200),
+    ("track-artwork", 200),
+    ("refresh", 200),
+    ("loudness", 200),
+    ("loudness-scan", 202),
+    ("playlists", 200),
+    ("playlist-put", 200),
+    ("playlist-delete", 200),
+    ("create", 201),
+    ("rename", 200),
+    ("delete", 200),
+    ("members", 200),
+    ("control-pause", 200),
+    ("queue-append", 200),
+    ("room-artwork", 200),
+    ("batch-control", 200),
+    ("stereo", 200),
+    ("swap-pair", 200),
+    ("clear-pair", 200),
+    ("cal-start", 200),
+    ("cal-analyze", 200),
+    ("cal-apply", 200),
+    ("topology", 200),
+    ("vol-ok", 200),
+    ("eq-get", 200),
+    ("eq-set", 200),
+    ("eq-delete", 200),
+    ("role-set", 200),
+    ("identify", 200),
+    ("switch-group", 200),
+  ]
+  for (key, status) in requests {
+    let before = get("Rust", key)
+    let after = current(key)
+    guard field(before, "status") == Json(status) &&
+      field(after, "status") == Json(status) else {
+      fail(
+        "unexpected status for \{key}: \{before.stringify()} and \{after.stringify()}",
+      )
+    }
+    if field(before, "event") is String(event) {
+      assert_eq(field(after, "event"), Json(event))
+    }
+  }
+  for
+    kind in [
+      "wav16", "wav24", "wav32", "wav-float", "wav-32khz", "flac", "mp3", "aac",
+      "alac", "aiff", "vorbis", "opus", "http", "wma", "dsf", "dff",
+    ] {
+    guard current("input-" + kind) is { "started": true, "nonzero": true, .. } else {
+      fail("silent or unavailable input: " + kind)
+    }
+  }
+  assert_true(
+    current("input-ape")
+    is {
+      "started": true,
+      "duration_ms": 1000,
+      "nonzero": false,
+      "received_bytes": 46080,
+      ..
+    },
+  )
+  if @env.get_env_var("MOONPLAY_MAC_ENCODER") is Some(_) {
+    assert_true(
+      current("input-ape-tone")
+      is { "started": true, "nonzero": true, "received_bytes": 46080, .. },
+    )
+  }
+  for sender in ["Rust", "moonplay"] {
+    let ops = if sender == "Rust" {
+      ["replace", "next", "auto", "move", "resume"]
+    } else {
+      ["move", "resume"]
+    }
+    for op in ops {
+      guard get(sender, op + "-process")
+        is { "exit": "still running", "bytes_next_450_ms": String(n), .. } &&
+        n != "0" &&
+        !n.has_prefix("-") &&
+        get(sender, "after-" + op + "-new")
+        is { "speaker": { "online": true, .. }, .. } else {
+        fail("\{sender} lost audio during \{op}")
+      }
+    }
+  }
+  for
+    op in [
+      "repeat_one", "repeat_all", "repeat_off", "shuffle", "unshuffle", "next", "previous",
+      "append", "play_next", "move", "play_index", "remove", "clear",
+    ] {
+    guard current("list-" + op) is { "status": 200, .. } else {
+      fail("playlist operation " + op)
+    }
+  }
+  assert_true(
+    current("unsupported-channel")
+    is { "status": 409, "reply": { "code": "unsupported_command", .. }, .. },
+  )
+  assert_true(
+    current("displayed-channel")
+    is { "speaker": { "channel_role": "stereo", .. }, .. },
+  )
+  assert_true(current("volume-1") is { "volume": 45, .. })
+  assert_eq(current("volume-1"), current("volume-2"))
+  assert_true(
+    current("retry-create")
+    is { "status": 200, "reply": { "revision": 1, .. }, .. },
+  )
+  assert_true(current("same-id") is { "active_roles": ["player@v1"], .. })
+  assert_true(
+    current("id-logins")
+    is {
+      "space": { "code": "invalid_hello", .. },
+      "long": { "code": "invalid_hello", .. },
+      "plain": { "active_roles": ["player@v1"], .. },
+      ..
+    },
+  )
+  for key in ["id-trim", "id-length", "id-trim-put", "id-length-put"] {
+    assert_true(current(key) is { "status": 400, .. })
+  }
+  assert_true(current("id-plain-put") is { "in_target": false, .. })
+  assert_true(
+    current("hello-display") is { "active_roles": ["metadata@v1"], .. },
+  )
+  assert_true(
+    current("hello-rich")
+    is {
+      "active_roles": [
+        "player@v1",
+        "controller@v1",
+        "metadata@v1",
+        "artwork@v1",
+        "color@v1",
+        "visualizer@v1",
+      ],
+      ..
+    },
+  )
+  assert_true(current("second-source") is { "status": 201, .. })
+  assert_true(current("source-in-second-group") is { "kind": "file", .. })
+  assert_true(
+    current("volume-in-second-group") is { "volume": 32, "muted": true, .. },
+  )
+  assert_true(current("piano-members") is { "members": ["guest"], .. })
+  assert_true(
+    current("stale")
+    is { "status": 409, "reply": { "code": "revision_conflict", .. }, .. },
+  )
+  assert_true(
+    current("join-2")
+    is {
+      "speaker": {
+        "volume": 33,
+        "channel_role": "left",
+        "acoustic_delay_us": 15000,
+        ..
+      },
+      ..
+    },
+  )
+  assert_true(
+    current("reload-other")
+    is {
+      "started": true,
+      "room": {
+        "name": "Study",
+        "members": ["kept"],
+        "volume": 42,
+        "playback_state": "paused",
+        ..
+      },
+      ..
+    },
+  )
+  assert_true(
+    current("events")
+    is {
+      "status": 101,
+      "messages": [{ "revision": 1, .. }, { "revision": 2, .. }, ..],
+      ..
+    },
+  )
+  assert_true(
+    current("button-pause")
+    is { "room": { "playback_state": "paused", .. }, .. },
+  )
+  assert_true(
+    current("button-play")
+    is { "room": { "playback_state": "playing", .. }, .. },
+  )
+  assert_true(
+    current("start-mono") is { "sample_rate": 48000, "channels": 1, .. },
+  )
+  assert_true(
+    current("start-32k") is { "sample_rate": 32000, "channels": 2, .. },
+  )
+  assert_true(
+    current("cal-analyze")
+    is {
+      "report": {
+        "quality_passed": true,
+        "speakers": [_, { "measured_offset_us": 18000, .. }],
+        ..
+      },
+      ..
+    },
+  )
+  assert_true(
+    current("health") is { "status": 200, "reply": { "status": "ok", .. }, .. },
+  )
+  assert_true(current("ui") is { "status": 200, .. })
+}

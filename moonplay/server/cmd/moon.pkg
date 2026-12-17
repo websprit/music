@@ -3,6 +3,12 @@ import {
   "moonplay/server",
   "moonbitlang/core/env",
   "moonbitlang/core/string",
+  "moonbitlang/core/path",
+  "moonbitlang/core/json",
+  "moonbitlang/async",
+  "moonbitlang/async/fs",
+  "moonbitlang/async/stdio",
+  "moonbitlang/async/shell",
 }
 
 supported_targets = "native"

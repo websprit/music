@@ -46,12 +46,9 @@ async fn Source::open(path : String) -> Source {
     }
   }
   let wav = Wav::read_header(file)
-  {
-    input: File(file),
-    rate: wav.rate,
-    frames: wav.frames,
-    reader: () => first => wav.chunk(first),
-  }
+  Source::sampled(File(file), wav.rate, wav.frames, (first, n) => {
+    wav.chunk(first, count=n)
+  })
 }
 
 ///|
@@ -59,7 +56,7 @@ fn Source::from_pcm(clip : PcmSource) -> Source raise {
   guard !clip.id.trim().is_empty() &&
     @utf8.encode(clip.id).length() <= 256 &&
     !clip.id.iter().any(c => c.is_control()) &&
-    @core.playback_rates().contains(clip.sample_rate) &&
+    input_rate(clip.sample_rate) &&
     clip.channels >= 1 &&
     clip.channels <= 8 &&
     clip.bit_depth is (16 | 24 | 32) &&
@@ -68,20 +65,55 @@ fn Source::from_pcm(clip : PcmSource) -> Source raise {
     fail("unsupported application PCM format, length or content id")
   }
   let id = "pcm:\{clip.sample_rate}:\{clip.channels}:\{clip.bit_depth}:\{clip.frames}:\{clip.id}"
+  Source::sampled(App(id), clip.sample_rate, clip.frames, (start, n) => {
+    pcm_chunk(
+      n,
+      clip.channels,
+      clip.bit_depth / 8,
+      clip.frames,
+      start,
+      clip.read_at,
+    )
+  })
+}
+
+///|
+fn Source::sampled(
+  input : Input,
+  rate : Int32,
+  frames : Int64,
+  read : async (Int64, Int32) -> Array[Int32],
+) -> Source {
+  if rate % 50 == 0 {
+    return {
+      input,
+      rate,
+      frames,
+      reader: () => first => read(first, rate / 50),
+    }
+  }
+  let hz = rate.to_int64()
+  let total = (frames * 48000L + hz - 1L) / hz
   {
-    input: App(id),
-    rate: clip.sample_rate,
-    frames: clip.frames,
+    input,
+    rate: 48000,
+    frames: total,
     reader: () => {
-      start => {
-        pcm_chunk(
-          clip.sample_rate,
-          clip.channels,
-          clip.bit_depth / 8,
-          clip.frames,
-          start,
-          clip.read_at,
-        )
+      let mut lane = Packetizer::new(rate)
+      let mut next = 0L
+      let mut from = 0L
+      first => {
+        if next != first {
+          let pos = first % total * hz
+          from = pos / 48000L
+          lane = Packetizer::new(rate, phase=(pos % 48000L).to_int())
+        }
+        let n = lane.count()
+        next = -1L
+        let block = read(from, n)
+        next = first + 960L
+        from += n.to_int64()
+        lane.convert(block)
       }
     },
   }
@@ -92,4 +124,10 @@ fn Source::close(self : Source) -> Unit {
   if self.input is File(file) {
     file.close()
   }
+}
+
+///|
+/// Input rates are independent of the formats available to each receiver.
+fn input_rate(rate : Int32) -> Bool {
+  rate >= 8000 && rate <= 384000
 }

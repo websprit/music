@@ -14,6 +14,9 @@ extern "c" fn Host::ready(self : Host, port : Int32, udp : Int32) -> Unit = "moo
 extern "c" fn Host::should_stop(self : Host) -> Bool = "moonplay_host_stop"
 
 ///|
+extern "c" fn Host::require_trust(self : Host) -> Bool = "moonplay_host_require_trust"
+
+///|
 #borrow(dst)
 extern "c" fn Host::read(
   self : Host,
@@ -25,6 +28,39 @@ extern "c" fn Host::read(
 ///|
 #borrow(msg)
 extern "c" fn Host::error(self : Host, msg : Bytes) -> Unit = "moonplay_host_error"
+
+///|
+extern "c" fn Host::callbacks(self : Host) -> Int32 = "moonplay_host_callbacks"
+
+///|
+#borrow(dst)
+extern "c" fn Host::poll(self : Host, dst : FixedArray[Byte]) -> Int32 = "moonplay_host_poll"
+
+///|
+#borrow(data)
+extern "c" fn Host::event(self : Host, data : Bytes) -> Unit = "moonplay_host_event"
+
+///|
+fn Host::control(self : Host) -> @server.LocalControl? {
+  let mode = self.callbacks()
+  if mode == 0 {
+    return None
+  }
+  let buf = FixedArray::make(if mode == 2 { 1114112 } else { 0 }, b'\x00')
+  Some({
+    poll: () => {
+      let n = self.poll(buf)
+      if n == 0 {
+        None
+      } else if n < 0 || n > buf.length() {
+        Some(b"")
+      } else {
+        Some(Bytes::from_array(buf[:n]))
+      }
+    },
+    on_event: msg => self.event(@utf8.encode(msg.stringify() + "\u0000")),
+  })
+}
 
 ///|
 fn Host::option(self : Host, field : Int32) -> String? raise {
@@ -75,6 +111,8 @@ pub fn sender_main(
         @server.run(
           bind_ip=host.option(0).unwrap_or("127.0.0.1"),
           server_id=host.option(1).unwrap_or("moonplay-local"),
+          identity_path?=host.option(12),
+          require_trusted_device=host.require_trust(),
           name=host.option(2).unwrap_or("moonplay"),
           port~,
           udp_port~,
@@ -84,6 +122,16 @@ pub fn sender_main(
           discovery_name?=host.option(5),
           control_token?=host.option(6),
           device_token?=host.option(7),
+          library_root?=host.option(9),
+          library_index?=host.option(10),
+          network_origins=host
+            .option(11)
+            .unwrap_or("")
+            .split(",")
+            .filter(v => !v.trim().is_empty())
+            .map(v => v.trim().to_owned())
+            .to_array(),
+          control?=host.control(),
           on_ready=addr => host.ready(addr.http.port(), addr.udp.port()),
           await_stop=() => {
             while !host.should_stop() {

@@ -14,6 +14,13 @@ pub struct Stream {
 pub fn Stream::new(pcm : @core.AudioFormat) -> Stream raise {
   guard pcm.is_playable() else { fail("unsupported FLAC format") }
   let rate_code = match pcm.sample_rate {
+    8000 => 4
+    12000 => 0
+    16000 => 5
+    22050 => 6
+    24000 => 7
+    32000 => 8
+    176400 => 2
     44100 => 9
     48000 => 10
     88200 => 1

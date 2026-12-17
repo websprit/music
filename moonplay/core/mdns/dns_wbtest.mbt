@@ -1,6 +1,6 @@
 ///|
 fn fake_service() -> Service raise {
-  Service::new("书房 moonplay", @socket.Addr::parse("192.0.2.42:8927"), true)
+  service_for("书房 moonplay", @socket.Addr::parse("192.0.2.42:8927"), true)
 }
 
 ///|
@@ -12,7 +12,6 @@ test "PTR question uses the moonplay service name, network order and QU bit" {
   assert_eq(packet.questions[0].name, "_moonplay-server._tcp.local")
   assert_eq(packet.questions[0].kind, 12)
   assert_eq(packet.questions[0].cls, 0x8001)
-  assert_eq(group_addr().to_string(), "224.0.0.251:5353")
 }
 
 ///|
@@ -47,7 +46,7 @@ test "one response resolves the service, port, name and authentication without c
     guard svc.reply(query(), port) is Some((data, true)) else {
       fail("no answer")
     }
-    let reply = parse_reply(data, sender)
+    let reply = answers(data, sender)
     assert_eq(reply.length(), 1)
     let server = reply[0]
     assert_eq(server.name, "书房 moonplay")
@@ -57,19 +56,15 @@ test "one response resolves the service, port, name and authentication without c
     assert_eq(server.auth, "bearer")
     assert_eq(server.path, "/moonplay")
     assert_true(
-      parse_reply(data, @socket.Addr::parse("192.0.2.43:5353")).is_empty(),
+      answers(data, @socket.Addr::parse("192.0.2.43:5353")).is_empty(),
     )
     assert_true(
-      parse_reply(data, @socket.Addr::parse("192.0.2.42:9999")).is_empty(),
+      answers(data, @socket.Addr::parse("192.0.2.42:9999")).is_empty(),
     )
   }
-  assert_true(parse_reply(svc.response(goodbye=true), sender).is_empty())
-  let plain = Service::new(
-    "test",
-    @socket.Addr::parse("192.0.2.42:9000"),
-    false,
-  )
-  assert_eq(parse_reply(plain.response(), sender)[0].auth, "none")
+  assert_true(answers(svc.response(goodbye=true), sender).is_empty())
+  let plain = service_for("test", @socket.Addr::parse("192.0.2.42:9000"), false)
+  assert_eq(answers(plain.response(), sender)[0].auth, "none")
 }
 
 ///|
@@ -112,7 +107,7 @@ test "truncation, pointer loops, malformed names and TXT fields fail closed" {
   let sender = @socket.Addr::parse("192.0.2.42:5353")
   let data = svc.response()
   for n in 0..<data.length() {
-    let result = parse_reply(data[:n].to_owned(), sender) catch { _ => [] }
+    let result = answers(data[:n].to_owned(), sender) catch { _ => [] }
     assert_true(result.is_empty())
   }
   for n in 0..<query().length() {
@@ -144,19 +139,19 @@ test "truncation, pointer loops, malformed names and TXT fields fail closed" {
 test "service names use UTF-8 octets and announcements require a concrete IPv4 address" {
   let addr = @socket.Addr::parse("192.0.2.1:65535")
   let longest = "一二三四五六七八九十百千万亿甲乙丙丁戊己庚"
-  let service = Service::new(longest, addr, false)
+  let service = service_for(longest, addr, false)
   assert_true(
     service.reply(query(), 55555) is Some((b, true)) && b.length() <= 512,
   )
   for name in [longest + "a", "", "  ", "bad.name", "a\nb"] {
     assert_true(
-      (Some(Service::new(name, addr, false)) catch { _ => None }) is None,
+      (Some(service_for(name, addr, false)) catch { _ => None }) is None,
     )
   }
   for host in ["0.0.0.0:65535", "192.0.2.1:0", "224.0.0.251:5353", "[::1]:123"] {
     let addr = @socket.Addr::parse(host)
     assert_true(
-      (Some(Service::new("bad", addr, false)) catch { _ => None }) is None,
+      (Some(service_for("bad", addr, false)) catch { _ => None }) is None,
     )
   }
 }
@@ -166,7 +161,7 @@ test "public app id survives a change of address and maximally sized unicast rep
   let id = String::make(128, 'x')
   let name = String::make(63, 'Y')
   for host in ["192.0.2.1", "192.0.2.201"] {
-    let service = Service::new(
+    let service = service_for(
       name,
       @socket.Addr::parse("\{host}:65535"),
       true,
@@ -177,7 +172,7 @@ test "public app id survives a change of address and maximally sized unicast rep
     }
     assert_true(data.length() <= 512)
     let sender = @socket.Addr::parse("\{host}:5353")
-    let results = parse_reply(data, sender)
+    let results = answers(data, sender)
     assert_eq(results.length(), 1)
     assert_eq(results[0].name, name)
     assert_eq(results[0].host, host)
@@ -186,10 +181,51 @@ test "public app id survives a change of address and maximally sized unicast rep
   let addr = @socket.Addr::parse("192.0.2.201:23456")
   for invalid in [id + "x", "", "bad\nid"] {
     assert_true(
-      (Some(Service::new(name, addr, true, server_id=invalid)) catch {
+      (Some(service_for(name, addr, true, server_id=invalid)) catch {
         _ => None
       })
       is None,
     )
   }
+}
+
+///|
+test "a passive speaker is discoverable without impersonating a sender" {
+  let peer = @socket.Addr::parse("192.0.2.18:5353")
+  let endpoint = service_for(
+    "Office",
+    @socket.Addr::parse("192.0.2.18:8929"),
+    true,
+    speaker=true,
+    server_id="right-channel",
+  )
+  assert_true(endpoint.reply(query(), 42000) is None)
+  let (wire, _) = endpoint.reply(query(speaker=true), 42000).unwrap()
+  assert_true(answers(wire, peer).is_empty())
+  let found = answers(wire, peer, speaker=true)
+  assert_eq(found.length(), 1)
+  assert_eq(found[0].server_id, Some("right-channel"))
+  assert_eq(found[0].port, 8929)
+  assert_eq(found[0].auth, "bearer")
+}
+
+///|
+fn service_for(
+  name : String,
+  addr : @socket.Addr,
+  bearer : Bool,
+  speaker~ : Bool = false,
+  server_id~ : String = "moonplay-local",
+) -> Service raise {
+  guard !addr.is_ipv6() else { fail("expected IPv4") }
+  Service::new(name, addr.ip(), addr.port(), bearer, server_id~, speaker~)
+}
+
+///|
+fn answers(
+  data : Bytes,
+  sender : @socket.Addr,
+  speaker~ : Bool = false,
+) -> Array[Endpoint] raise {
+  parse_reply(data, sender.ip(), sender.port(), speaker~)
 }

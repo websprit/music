@@ -1,0 +1,8 @@
+///|
+test "S32_LE output preserves signed PCM samples and stereo order" {
+  assert_eq(widen(b"\x00\x80\xff\x7f", 2), b"\x00\x00\x00\x80\x00\x00\xff\x7f")
+  assert_eq(
+    widen(b"\x01\x00\x80\xff\xff\x7f", 3),
+    b"\x00\x01\x00\x80\x00\xff\xff\x7f",
+  )
+}

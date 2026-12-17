@@ -3,7 +3,7 @@ test "only loopback sockets allow unauthenticated operation" {
   let loopback = @socket.Addr::parse("127.0.0.1:8927")
   let external = @socket.Addr::parse("0.0.0.0:8928")
   let open = Access::new(loopback, loopback, None, None)
-  assert_true(matches_header(open.control, None))
+  assert_true(@transport.matches_header(open.control, None))
   for
     (http, udp) in [
       (loopback, external),
@@ -15,9 +15,11 @@ test "only loopback sockets allow unauthenticated operation" {
     }
     assert_true(result is None)
     let access = Access::new(http, udp, Some("shared"), None)
-    assert_false(matches_header(access.control, None))
-    assert_false(matches_header(access.control, Some("Bearer shAred")))
-    assert_true(matches_header(access.device, Some("Bearer shared")))
+    assert_false(@transport.matches_header(access.control, None))
+    assert_false(
+      @transport.matches_header(access.control, Some("Bearer shAred")),
+    )
+    assert_true(@transport.matches_header(access.device, Some("Bearer shared")))
   }
   for token in ["", "bad\r\nheader", "a b"] {
     assert_true(

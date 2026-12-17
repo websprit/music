@@ -11,6 +11,19 @@ import {
 ----
 
 ///|
+fn positive_counter(output : String, name : String) -> Bool {
+  let prefix = name + "="
+  for line in output.split("\n") {
+    for entry in line.trim().split(" ") {
+      if entry.strip_prefix(prefix) is Some(value) {
+        return (@string.parse_int(value) catch { _ => 0 }) > 0
+      }
+    }
+  }
+  false
+}
+
+///|
 fn setting(name : String, fallback : String) -> String {
   @env.get_env_var(name).unwrap_or(fallback)
 }
@@ -138,18 +151,33 @@ async fn verify(
       guard stats.contains(
           "chunks=100 frames=88200 bytes=352800 dropped=0 retries=0",
         ) &&
-        stats.contains("ws_samples=") &&
-        !stats.contains("ws_samples=0") &&
-        (
-          android is Some(_) ||
-          (stats.contains("udp_samples=") && !stats.contains("udp_samples=0"))
-        ) else {
+        positive_counter(stats, "ws_samples") &&
+        (android is Some(_) || positive_counter(stats, "udp_samples")) else {
         fail("invalid audio or clock metrics: " + stats)
       }
       let actual = @fs.read_file(path).binary()
       let expected = @fs.read_file(work + "/expected.pcm").binary()
       guard actual.length() == 352800 && actual == expected else {
         fail("PCM differs from fixture")
+      }
+      if @env.get_env_var("MOONPLAY_VERIFY_OPUS") == Some("1") {
+        let opus = work + "/" + kind + "-opus.pcm"
+        let lossy = @shell.Cmd(
+          speaker,
+          ["127.0.0.1", port.to_string(), "12", opus, "opus", "opus-test"],
+          env={ "MOONPLAY_DEVICE_TOKEN": "test-speaker" },
+          inherit_env=false,
+        ).output(timeout_ms=8000)
+        lossy.check()
+        let samples = @fs.read_file(opus).binary()
+        guard lossy
+          .stdout()
+          .contains("chunks=12 frames=11520 bytes=46080 dropped=0") &&
+          samples.length() == 46080 &&
+          samples != Bytes::make(46080, 0) else {
+          fail("Opus did not deliver 12 audible packets")
+        }
+        println(kind + " Opus: 11520 non-silent stereo frames")
       }
       assert_eq(host.wait(), 0)
       println(kind + " " + stats.trim().to_owned())

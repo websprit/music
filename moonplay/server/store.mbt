@@ -21,6 +21,12 @@ priv struct SavedRoom {
   volume : Int32?
   muted : Bool?
   preserve_volume_offsets : Bool
+  pair : Stereo?
+  dsp : Json?
+  playlist : Playlist?
+  selection : Json?
+  selected_frame : Int64?
+  selected_state : String?
 }
 
 ///|
@@ -30,6 +36,10 @@ priv struct SavedState {
   input : String
   revision : Int64
   rooms : Map[String, SavedRoom]
+  settings : Map[String, DeviceSettings]?
+  trusted : Map[String, Json]?
+  equalizers : Map[String, Json]?
+  playlists : Map[String, Playlist]?
 }
 
 ///|
@@ -55,12 +65,15 @@ async fn StateStore::open(
 ) -> StateStore {
   guard !path.trim().is_empty() else { fail("empty moonplay state path") }
   let input = match (source_path, source) {
-    (Some(p), Some(s)) if s.input is File(file) => {
-      let (sec, ns) = file.mtime()
-      let size = file.size()
-      let name = @fs.realpath(p)
-      "\{s.rate}:\{s.frames}:\{size}:\{sec}:\{ns}:\{name}"
-    }
+    (Some(p), Some(s)) if s.input is File(_) =>
+      if is_network(p) {
+        "network:\{@core.device_hash(p)}:\{s.rate}:\{s.frames}"
+      } else {
+        let (sec, ns) = @fs.mtime(p)
+        let size = @fs.file_size(p)
+        let name = @fs.realpath(p)
+        "\{s.rate}:\{s.frames}:\{size}:\{sec}:\{ns}:\{name}"
+      }
     (None, Some(s)) if s.input is App(id) => id
     (None, None) => "tone"
     _ => fail("missing input")
@@ -89,6 +102,11 @@ fn StateStore::close(self : StateStore) -> Unit {
 }
 
 ///|
+fn Playlist::persistable(self : Playlist) -> Playlist {
+  { ..self, tracks: self.tracks.map(saved_spec), }
+}
+
+///|
 fn Multiroom::checkpoint(
   self : Multiroom,
   input : String,
@@ -100,15 +118,50 @@ fn Multiroom::checkpoint(
     rooms[id] = {
       name: room.name,
       members: ordered_ids(room.configured),
-      file: t.frames != 0L,
-      playback_state: t.state.label(),
-      frame: t.position(now),
+      file: if id == "default" {
+        self.source is Some(_)
+      } else {
+        t.frames != 0L && self.source is Some(_)
+      },
+      playback_state: if room.track.owned ||
+        room.track.live is Some(_) ||
+        room.track.explicit {
+        "stopped"
+      } else {
+        t.state.label()
+      },
+      frame: if room.track.owned ||
+        room.track.live is Some(_) ||
+        room.track.explicit {
+        0L
+      } else {
+        t.position(now)
+      },
       volume: room.group_volume,
       muted: room.group_mute,
       preserve_volume_offsets: room.preserve_offsets,
+      pair: room.pair,
+      dsp: Some(room.dsp_spec),
+      playlist: room.playlist.map(list => list.persistable()),
+      selection: if room.track.live is None {
+        room.track.spec.map(saved_spec)
+      } else {
+        Track::silence().spec
+      },
+      selected_frame: Some(t.position(now)),
+      selected_state: Some(t.state.label()),
     }
   }
-  { format: "moonplay-rooms-v1", input, revision: self.revision, rooms, }
+  {
+    format: "moonplay-rooms-v1",
+    input,
+    revision: self.revision,
+    rooms,
+    settings: Some(self.settings),
+    trusted: Some(self.trusted.map((_, dev) => Json(dev))),
+    equalizers: Some(self.equalizers),
+    playlists: Some(self.playlists.map((_, list) => list.persistable())),
+  }
 }
 
 ///|
@@ -117,8 +170,43 @@ fn Multiroom::restore(
   state : SavedState,
   input : String,
 ) -> Unit raise {
-  guard state.format == "moonplay-rooms-v1" && state.input == input else {
-    fail("state version or audio input mismatch")
+  guard state.format == "moonplay-rooms-v1" && !state.input.is_empty() else {
+    fail("state version or audio input invalid")
+  }
+  let changed = state.input != input
+  if state.playlists is Some(items) {
+    for name, list in items {
+      ignore(validated_id(name))
+      list.validate()
+      self.playlists[name] = list
+    }
+  }
+  if state.equalizers is Some(items) {
+    for id, value in items {
+      ignore(validated_id(id))
+      ignore(@dsp.Processor::new(value, 48000, room_eq=true))
+      self.equalizers[id] = value
+    }
+  }
+  if state.trusted is Some(items) {
+    for id, value in items {
+      ignore(validated_id(id))
+      // The original state format only persisted explicitly granted native IDs.
+      let record : Json = match value {
+        String(name) => { "name": Json(name), "trust_level": "native" }
+        { "name": String(_), "trust_level": String(level), .. } if level
+          is ("native" | "readonly" | "player-only") => value
+        _ => fail("invalid trusted device")
+      }
+      self.trusted[id] = TrustedDevice::parse(id, record)
+    }
+  }
+  if state.settings is Some(items) {
+    for id, settings in items {
+      ignore(validated_id(id))
+      settings.check()
+      self.settings[id] = settings
+    }
   }
   guard state.revision >= 0L &&
     state.revision < 9223372036854775807L &&
@@ -134,8 +222,8 @@ fn Multiroom::restore(
       @utf8.encode(saved.name).length() <= 256 else {
       fail("invalid group identity")
     }
-    guard (!saved.file || self.source is Some(_)) &&
-      (id != "default" || saved.file == (self.source is Some(_))) else {
+    guard (state.input != "tone" || !saved.file) &&
+      (id != "default" || saved.file == (state.input != "tone")) else {
       fail("invalid group input")
     }
     let room = if id == "default" {
@@ -154,7 +242,7 @@ fn Multiroom::restore(
     }
     let t = room.timeline
     guard saved.frame >= 0L &&
-      (if saved.file {
+      (if saved.file && !changed {
         saved.frame <= t.frames
       } else {
         saved.frame <= 1000000000000000L
@@ -167,7 +255,14 @@ fn Multiroom::restore(
       "stopped" => Stopped
       _ => fail("invalid group state")
     }
-    t.first_frame = saved.frame
+    t.first_frame = if changed && (saved.file || id == "default") {
+      0L
+    } else {
+      saved.frame
+    }
+    if changed && saved.file && self.source is None {
+      t.state = Stopped
+    }
     if saved.volume is Some(volume) && (volume < 0 || volume > 100) {
       fail("invalid group volume")
     }
@@ -175,6 +270,12 @@ fn Multiroom::restore(
     room.group_volume = saved.volume
     room.group_mute = saved.muted
     room.preserve_offsets = saved.preserve_volume_offsets
+    if saved.dsp is Some(spec) {
+      room.prepare_dsp({ "dsp": spec })
+    }
+    if saved.playlist is Some(list) {
+      list.validate()
+    }
     for speaker_id in saved.members {
       guard validated_id(speaker_id) == speaker_id &&
         !members.contains(speaker_id) else {
@@ -182,6 +283,10 @@ fn Multiroom::restore(
       }
       members[speaker_id] = true
       room.configured[speaker_id] = true
+    }
+    if saved.pair is Some(pair) {
+      guard pair.valid_for(room) else { fail("invalid saved stereo pair") }
+      room.pair = Some(pair)
     }
     self.rooms[id] = room
   }
@@ -213,6 +318,7 @@ async fn StateStore::load(
   )
   multi.restore(state, self.input)
   self.previous = Some(data)
+  multi.saved_selections = Some(state.rooms)
   multi
 }
 

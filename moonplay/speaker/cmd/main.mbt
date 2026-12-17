@@ -1,34 +1,63 @@
 ///|
 async fn main {
   let args = @env.args()
-  if args.get(1) == Some("--discover") {
+  if args.get(1) == Some("--devices") {
+    println(Json::array(@portaudio.devices()).stringify())
+    return
+  }
+  if args.get(1)
+    is Some(
+      "--discover"
+      | "--discover-speakers"
+      | "--watch"
+      | "--watch-speakers",
+    ) {
     guard args.length() == 3 else {
-      fail("usage: moon run speaker/cmd -- --discover LOCAL_IPV4")
+      fail("choose a discovery command and one local IPv4 interface")
     }
-    let services = @discovery.browse(args[2])
-    println(Json(services).stringify())
+    let speaker = args[1].has_suffix("-speakers")
+    if args[1].has_prefix("--watch") {
+      @discovery.watch(() => args[2], speaker~, on_change=services => {
+        println(Json(services).stringify())
+        true
+      })
+    } else {
+      let services = @discovery.browse(args[2], speaker~)
+      println(Json(services).stringify())
+    }
     return
   }
   if args.length() > 7 || args.get(1) == Some("--help") {
     println(
-      "moon run speaker/cmd -- [host=127.0.0.1] [port=8927] [chunks=100] [new-file.wav|new-file.pcm|play|alsa:device|-] [0|16|24|flac|flac16|flac24|opus] [client-id]",
+      "moon run speaker/cmd -- [host=127.0.0.1] [port=8927] [chunks=100] [new-file.wav|new-file.pcm|play|alsa:device|portaudio|portaudio:index|-] [0|16|24|mono16|mono24|flac|flac16|flac24|opus|auto] [client-id]",
     )
-    println("moon run speaker/cmd -- --discover LOCAL_IPV4")
+    println("moon run speaker/cmd -- --devices")
+    println(
+      "moon run speaker/cmd -- [--discover|--watch|--discover-speakers|--watch-speakers] LOCAL_IPV4",
+    )
     return
   }
   let host = args.get(1).unwrap_or("127.0.0.1")
   let port = @string.parse_int(args.get(2).unwrap_or("8927"))
   let limit = @string.parse_int(args.get(3).unwrap_or("100"))
   let (codec, bits) = match args.get(5).unwrap_or("0") {
+    "mono16" => ("pcm", 16)
+    "mono24" => ("pcm", 24)
     "opus" => ("opus", 16)
+    "auto" => ("auto", 16)
     "flac" => ("flac", 0)
     "flac16" => ("flac", 16)
     "flac24" => ("flac", 24)
     raw => ("pcm", @string.parse_int(raw))
   }
   let path = args.get(4).unwrap_or("-")
+  let desktop = path == "portaudio" || path.has_prefix("portaudio:")
+  let hardware = desktop || path.has_prefix("alsa:")
   let wav = path.to_lower().has_suffix(".wav")
-  guard limit >= 0 && bits is (0 | 16 | 24) && port > 0 && port <= 65535 else {
+  guard limit >= 0 &&
+    bits is (0 | 16 | 24) &&
+    (port > 0 || (host == "auto" && port == 0)) &&
+    port <= 65535 else {
     fail("check port, chunk count and bit depth")
   }
   let latency_us = @string.parse_int(
@@ -44,10 +73,47 @@ async fn main {
     ),
   )
   let client_id = args.get(6).unwrap_or("moonplay-speaker")
+  let continuous = match @env.get_env_var("MOONPLAY_CONTINUOUS") {
+    None => limit == 0
+    Some("0") => false
+    Some("1") => true
+    _ => fail("MOONPLAY_CONTINUOUS must be 0 or 1")
+  }
+  let auto_discovery : @speaker.AutoDiscovery? = if host == "auto" {
+    guard @env.get_env_var("MOONPLAY_INTERFACE_IP") is Some(ip) else {
+      fail("set MOONPLAY_INTERFACE_IP to a local IPv4 address for discovery")
+    }
+    Some({
+      interface_ip: () => ip,
+      server_id: @env.get_env_var("MOONPLAY_TARGET_ID"),
+      name_filter: @env.get_env_var("MOONPLAY_TARGET_NAME"),
+      accept: if @env.get_env_var("MOONPLAY_APPROVED_SENDER") is Some(target) {
+        Some(ep => "\{ep.host}:\{ep.port}" == target)
+      } else {
+        None
+      },
+    })
+  } else {
+    None
+  }
   let report = @async.with_task_group() <| group => {
     let mut sink : @alsa.Sink? = None
     defer (if sink is Some(s) { s.close() })
-    let playout : @speaker.Playout? = if path.has_prefix("alsa:") {
+    let mut pa : @portaudio.Sink? = None
+    defer (if pa is Some(s) { s.close() })
+    let playout : @speaker.Playout? = if desktop {
+      Some({
+        lead_us: 60000L,
+        queued_frames: () => {
+          if pa is Some(s) {
+            s.queued_frames()
+          } else {
+            None
+          }
+        },
+        flush: () => if pa is Some(s) { s.clear() },
+      })
+    } else if path.has_prefix("alsa:") {
       Some({
         lead_us: 25000L,
         queued_frames: () => {
@@ -72,25 +138,64 @@ async fn main {
     let report = @speaker.receive(
       host,
       port,
+      auto_discovery?,
+      state_path?=@env.get_env_var("MOONPLAY_SPEAKER_STATE_FILE"),
       client_id~,
+      listen=@env.get_env_var("MOONPLAY_LISTEN") == Some("1"),
+      discovery_name?=@env.get_env_var("MOONPLAY_SPEAKER_MDNS_NAME"),
+      on_listening=addr => {
+        println("moonplay speaker ws://\{addr}\{@core.WS_PATH}")
+      },
       ws_path=@env.get_env_var("MOONPLAY_WS_PATH").unwrap_or(@core.WS_PATH),
       audio_latency_us=latency_us,
       limit~,
+      continuous~,
       max_retries=retries,
-      keep_late=path != "-" && path != "play" && !path.has_prefix("alsa:"),
+      keep_late=path != "-" && path != "play" && !hardware,
       on_retry=ms => println("connection lost, retry in \{ms} ms"),
       bits~,
+      mono=args.get(5) is Some("mono16" | "mono24"),
       codec~,
       playout?,
       token?=@env.get_env_var("MOONPLAY_DEVICE_TOKEN"),
       on_format=format => {
+        if (hardware || path == "-" || path == "play") && output != Some(format) {
+          // ffplay reads raw PCM at one rate. Discard the old process and
+          // its buffered samples before handing it another format.
+          if stream is Some(writer) && process is Some(old) {
+            writer.close()
+            stream = None
+            process = None
+            old.cancel()
+          }
+          if sink is Some(s) {
+            s.close()
+          }
+          if pa is Some(s) {
+            s.close()
+          }
+          pa = None
+          sink = None
+          output = None
+        }
         if output is None {
           output = Some(format)
           println(
             "PCM \{format.sample_rate} Hz, stereo, \{format.bit_depth}-bit LE",
           )
-          if path.strip_prefix("alsa:") is Some(device) {
-            sink = Some(@alsa.Sink::open(device.to_owned(), format))
+          if desktop {
+            let index = if path == "portaudio" {
+              -1
+            } else {
+              @string.parse_int(path[10:])
+            }
+            pa = Some(@portaudio.Sink::open(format, index~))
+          } else if path.strip_prefix("alsa:") is Some(device) {
+            let s32 = @env.get_env_var("MOONPLAY_ALSA_S32") == Some("1")
+            sink = Some(@alsa.Sink::open(device.to_owned(), format, s32~))
+            if s32 {
+              println("alsa_format=S32_LE")
+            }
           } else if path == "play" {
             let (input, writer) = @process.write_to_process()
             stream = Some(writer)
@@ -124,9 +229,14 @@ async fn main {
             }
           }
         }
-        guard output == Some(format) else { fail("output format changed") }
+        guard output == Some(format) else {
+          fail("cannot put two PCM formats into the same capture file")
+        }
       },
       on_pcm=(format, frame) => {
+        if pa is Some(s) {
+          s.write(frame.payload)
+        }
         if sink is Some(s) {
           s.write(frame.payload)
         }
@@ -148,8 +258,19 @@ async fn main {
     )
     if sink is Some(s) {
       s.drain()
+      match s.observation() {
+        Timestamped(age_us~) => println("clock=alsa_monotonic age_us=\{age_us}")
+        Estimated => println("clock=estimated")
+        Unavailable => println("clock=unavailable")
+      }
       println(
         "correction_ppm=\{report.correction_ppm} hard_adjustments=\{report.hard_adjustments} recoveries=\{s.recoveries()}",
+      )
+    }
+    if pa is Some(s) {
+      s.drain()
+      println(
+        "correction_ppm=\{report.correction_ppm} hard_adjustments=\{report.hard_adjustments} underruns=\{s.underruns()}",
       )
     }
     if stream is Some(s) && process is Some(p) {

@@ -28,7 +28,7 @@ typedef struct moonplay_server_options {
     const char *server_id;          /* Stable, public identifier. */
     const char *name;               /* Display name. */
     const char *source_path;        /* WAV or FLAC. Mutually exclusive with pcm. */
-    const moonplay_pcm_source *pcm; /* If neither source is set, play a test tone. */
+    const moonplay_pcm_source *pcm; /* Without a source the app starts stopped. */
     const char *state_path;         /* Optional local file for group state. */
     const char *discovery_name;     /* Optional mDNS instance on a specific IPv4. */
     const char *control_token;      /* Required for non-loopback addresses. */
@@ -37,6 +37,21 @@ typedef struct moonplay_server_options {
     void (*on_ready)(void *context, int32_t port, int32_t udp_port);
     int32_t (*should_stop)(void *context); /* Required. Return nonzero to stop. */
     void (*on_error)(void *context, const char *message);
+    /* Optional v2 fields. Directories and origins must be granted by the host. */
+    const char *library_root;
+    const char *library_index;
+    const char *network_origins; /* Comma-separated exact HTTP(S) origins. */
+    /* Return 0 when idle or the count written to dst. Write a UTF-8 JSON
+     * request (id, method, path, body), then LF + bytes only for a PCM push.
+     * The engine guarantees capacity >= 1114112. Never retain dst. */
+    int32_t (*poll)(void *context, uint8_t *dst, int32_t capacity);
+    /* UTF-8 JSON reply or revision event, valid until the callback returns.
+     * A reply echoes the request id. Do not block the worker thread. */
+    void (*on_event)(void *context, const char *json);
+    /* Optional. A persistent public ID in an app-owned file overrides server_id.
+     * Require explicit authorization before accepting any device role. */
+    const char *identity_path;
+    int32_t require_trusted_device;
 } moonplay_server_options;
 
 enum moonplay_result {

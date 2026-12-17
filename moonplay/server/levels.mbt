@@ -38,18 +38,28 @@ fn Player::command(
       self.muted = muted
       self.pending_mute = Some((muted, now + 2000000L))
     }
-    ChannelRole(role) => self.role = role
-    AcousticDelay(_) => ()
+    ChannelRole(role) => {
+      self.role = role
+      self.pending_role = Some((role, now + 2000000L))
+    }
+    AcousticDelay(us) => {
+      self.acoustic_delay_us = us
+      self.pending_delay = Some((us, now + 2000000L))
+    }
   }
   true
 }
 
 ///|
 fn Room::push_settings(self : Room, player : Player, now : Int64) -> Unit {
-  if self.group_mute is Some(muted) && !player.command(Mute(muted), now) {
+  if self.group_mute is Some(muted) &&
+    player.supports(Mute(muted)) &&
+    !player.command(Mute(muted), now) {
     player.stop()
   }
-  if self.group_volume is Some(v) && !player.command(Volume(v), now) {
+  if self.group_volume is Some(v) &&
+    player.supports(Volume(v)) &&
+    !player.command(Volume(v), now) {
     player.stop()
   }
 }
@@ -60,7 +70,7 @@ fn Room::levels(self : Room) -> (Int32, Bool) {
   let mut n = 0
   let mut muted = true
   for _, p in self.players {
-    if !p.closed {
+    if !p.closed && p.audio() {
       n += 1
       sum += p.volume
       muted = muted && p.muted
@@ -103,7 +113,7 @@ fn group_levels(
 fn Room::set_volume(self : Room, target : Int32, now : Int64) -> Unit {
   let active = ordered_ids(self.players)
     .map(id => self.players.get(id).unwrap())
-    .filter(p => !p.closed)
+    .filter(p => !p.closed && p.supports(Volume(target)))
   let volumes = group_levels(
     active.map(p => p.volume),
     target,
@@ -153,7 +163,7 @@ fn Room::resolve(self : Room, value : Json) -> GroupControl raise {
 fn Room::set_mute(self : Room, mute : Bool, sent : Int64) -> Unit {
   self.group_mute = Some(mute)
   for _, p in self.players {
-    if !p.closed && !p.command(Mute(mute), sent) {
+    if !p.closed && p.supports(Mute(mute)) && !p.command(Mute(mute), sent) {
       p.stop()
     }
   }

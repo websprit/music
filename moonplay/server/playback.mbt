@@ -186,6 +186,10 @@ fn Room::apply(
 ///|
 fn Room::announce_change(self : Room, old : Playback) -> Unit {
   let state = self.timeline.state
+  if self.preview is Some(p) {
+    p.consumed = 0L
+    p.output_pos = -1L
+  }
   self.lanes.clear()
   self.reset_codec()
   for _, p in self.players {
@@ -195,6 +199,9 @@ fn Room::announce_change(self : Room, old : Playback) -> Unit {
     p.flush()
     if old != state {
       p.send_control(self.group_message())
+    }
+    if !p.audio() {
+      continue
     }
     if old == Playing {
       p.send_control({ kind: "stream/clear", payload: { "roles": ["player"] }, })
@@ -208,7 +215,11 @@ fn Room::announce_change(self : Room, old : Playback) -> Unit {
 }
 
 ///|
-fn Room::group_snapshot(self : Room, now : Int64) -> Json {
+fn Room::group_snapshot(
+  self : Room,
+  now : Int64,
+  settings~ : Map[String, DeviceSettings] = Map([]),
+) -> Json {
   let members = self.configured.copy()
   for id, p in self.players {
     if !p.closed {
@@ -218,23 +229,42 @@ fn Room::group_snapshot(self : Room, now : Int64) -> Json {
   let ids = ordered_ids(members)
   let (volume, muted) = self.levels()
   let timeline = self.timeline
+  let (position, duration) = self.progress(now)
   {
     "id": Json(self.id),
     "name": Json(self.name),
-    "source": if timeline.frames == 0L {
-      { "kind": "test-tone", "uri": "tone://440" }
-    } else if self.app_input {
-      { "kind": "pcm", "uri": "app" }
+    "source": self.track.public_spec(),
+    "current_metadata": self.track.metadata,
+    "artwork_id": if self.track.artwork is Some(cover) {
+      Json(cover.id)
     } else {
-      { "kind": "file", "uri": "local" }
+      Json::null()
+    },
+    "artwork_url": if self.track.artwork is Some(_) {
+      Json("/api/v1/groups/" + @percent.encode(self.id) + "/artwork")
+    } else {
+      Json::null()
+    },
+    "calibrating": Json(self.measuring),
+    "live": if self.track.live is Some(live) {
+      live.info()
+    } else {
+      Json::null()
     },
     "members": Json(ids),
+    "stereo_pair": self.stereo_status(ids, settings),
+    "dsp": self.dsp_spec,
+    "playlist": if self.playlist is Some(list) {
+      list.public_list()
+    } else {
+      Json::null()
+    },
     "volume": Json(volume),
     "muted": Json(muted),
     "preserve_volume_offsets": Json(self.preserve_offsets),
     "playback_state": Json(timeline.state.label()),
-    "position_ms": @core.time_number(timeline.position_ms(now)),
-    "duration_ms": @core.time_number(timeline.duration_ms()),
+    "position_ms": @core.time_number(position),
+    "duration_ms": @core.time_number(duration),
     "seekable": Json(timeline.frames > 0L),
     "source_error": if timeline.read_failed {
       Json::string("read_failed")

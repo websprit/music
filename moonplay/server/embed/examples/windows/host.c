@@ -44,7 +44,7 @@ static DWORD WINAPI run_sender(void *context) {
 }
 
 /* Accept a Unicode path from the desktop and keep its UTF-8 copy alive
- * until the worker returns. No argument selects the test tone. */
+ * until the worker returns. Without a file the sender starts idle. */
 int wmain(int argc, wchar_t **argv) {
     if (argc > 2)
         return 1;

@@ -1,0 +1,18 @@
+import {
+  "moonplay/core",
+  "moonplay/core/render",
+  "moonplay/speaker",
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/async/runtime_internal",
+  "moonbitlang/core/async/signal",
+  "moonbitlang/async",
+}
+
+options(
+  "allow-experimental-packages": true,
+  "native-stub": [ "bridge.c" ],
+)
+
+supported_targets = "native"
+
+pkgtype(kind: "foreign_library")

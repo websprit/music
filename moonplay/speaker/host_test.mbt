@@ -235,19 +235,24 @@ async test "an app controls its public identity and the endpoint advertises the 
 async test "app playback and both clocks work over IPv6 loopback" {
   let mut tcp = 0
   @async.with_timeout(5000, () => {
-    @server.run(bind_ip="::1", on_ready=addr => tcp = addr.http.port(), await_stop=() => {
-      for host in ["[::1]", "::1"] {
-        let report = @speaker.receive(
-          host,
-          tcp,
-          client_id="ipv6-" + host,
-          bits=16,
-          limit=6,
-          on_pcm=(_, frame) => assert_eq(frame.payload.length(), 3840),
-        )
-        assert_eq(report.frames, 5760L)
-        assert_true(report.ws_samples > 0 && report.udp_samples > 0)
-      }
-    })
+    @server.run(
+      bind_ip="::1",
+      test_tone=true,
+      on_ready=addr => tcp = addr.http.port(),
+      await_stop=() => {
+        for host in ["[::1]", "::1"] {
+          let report = @speaker.receive(
+            host,
+            tcp,
+            client_id="ipv6-" + host,
+            bits=16,
+            limit=6,
+            on_pcm=(_, frame) => assert_eq(frame.payload.length(), 3840),
+          )
+          assert_eq(report.frames, 5760L)
+          assert_true(report.ws_samples > 0 && report.udp_samples > 0)
+        }
+      },
+    )
   })
 }

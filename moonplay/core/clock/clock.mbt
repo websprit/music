@@ -3,7 +3,7 @@
 // MoonBit port of src/time_filter.cpp and the RTT gate in src/udp_time_sync.cpp.
 
 ///|
-priv struct Measurement {
+pub(all) struct Measurement {
   offset : Int64
   rtt : Int64
   error_bound : Int64
@@ -13,12 +13,12 @@ priv struct Measurement {
 ///|
 /// Bound each timestamp before taking signed differences and summing them.
 /// This still allows clocks with independent epochs, including negative ones.
-fn valid_time(value : Int64) -> Bool {
+pub fn valid_time(value : Int64) -> Bool {
   value >= -2305843009213693951L && value <= 2305843009213693951L
 }
 
 ///|
-fn measure(t1 : Int64, t2 : Int64, t3 : Int64, t4 : Int64) -> Measurement? {
+pub fn measure(t1 : Int64, t2 : Int64, t3 : Int64, t4 : Int64) -> Measurement? {
   if !valid_time(t1) ||
     !valid_time(t2) ||
     !valid_time(t3) ||
@@ -40,7 +40,7 @@ fn measure(t1 : Int64, t2 : Int64, t3 : Int64, t4 : Int64) -> Measurement? {
 }
 
 ///|
-priv struct RttGate {
+pub struct RttGate {
   window : Array[Int64]
   mut index : Int32
   mut rejected : Int32
@@ -48,14 +48,14 @@ priv struct RttGate {
 }
 
 ///|
-fn RttGate::new() -> RttGate {
+pub fn RttGate::new() -> RttGate {
   { window: [], index: 0, rejected: 0, best: None, }
 }
 
 ///|
 /// Re-establish the baseline after eight consecutive outliers, using the
 /// cleanest sample from the run. An isolated spike never enters the filter.
-fn RttGate::accept(self : RttGate, sample : Measurement) -> Measurement? {
+pub fn RttGate::accept(self : RttGate, sample : Measurement) -> Measurement? {
   let min_rtt = self.window.fold(init=100000L, (a, b) => a.min(b))
   let mut chosen = sample
   if self.window.length() >= 3 && sample.rtt > min_rtt + 8000L {
@@ -84,7 +84,7 @@ fn RttGate::accept(self : RttGate, sample : Measurement) -> Measurement? {
 ///|
 /// State is offset in microseconds and drift in microseconds per microsecond.
 /// Covariance is symmetric, so only its three distinct entries are stored.
-priv struct Clock {
+pub struct Clock {
   mut count : Int32
   mut last : Int64
   mut offset : Double
@@ -97,7 +97,7 @@ priv struct Clock {
 }
 
 ///|
-fn Clock::new() -> Clock {
+pub fn Clock::new() -> Clock {
   {
     count: 0,
     last: 0L,
@@ -124,7 +124,7 @@ fn Clock::anchor(self : Clock, value : Double, variance : Double) -> Unit {
 }
 
 ///|
-fn Clock::update(self : Clock, sample : Measurement) -> Bool {
+pub fn Clock::update(self : Clock, sample : Measurement) -> Bool {
   if sample.received <= self.last {
     return false
   }
@@ -190,7 +190,7 @@ fn Clock::update(self : Clock, sample : Measurement) -> Bool {
 }
 
 ///|
-fn Clock::server_time(self : Clock, client_us : Int64) -> Int64 {
+pub fn Clock::server_time(self : Clock, client_us : Int64) -> Int64 {
   let drift = if self.use_drift { self.drift } else { 0.0 }
   let offset = self.offset + drift * (client_us - self.last).to_double()
   // std::round in the original rounds half away from zero.

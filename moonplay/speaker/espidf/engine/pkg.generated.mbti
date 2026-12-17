@@ -1,0 +1,15 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "moonplay/speaker/espidf/engine"
+
+// Values
+pub fn step(Host, Int32, Int64, Int32) -> Int32
+
+// Errors
+
+// Types and methods
+#external
+pub type Host
+
+// Type aliases
+
+// Traits

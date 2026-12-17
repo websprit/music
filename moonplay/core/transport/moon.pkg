@@ -1,4 +1,8 @@
 import {
+  "moonbitlang/async",
+  "moonbitlang/async/http",
+  "moonbitlang/async/socket",
+  "moonbitlang/async/types",
   "moonbitlang/async/websocket",
   "moonbitlang/core/buffer",
   "moonbitlang/core/encoding/utf8",
@@ -6,7 +10,7 @@ import {
 }
 
 options(
-  "native-stub": [ "clock.c" ],
+  "native-stub": [ "clock.c", "qos.c" ],
 )
 
 supported_targets = "native"

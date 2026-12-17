@@ -1,0 +1,226 @@
+----
+import {
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+  "moonbitlang/core/string",
+  "moonbitlang/async",
+  "moonbitlang/async/fs",
+  "moonbitlang/async/http",
+  "moonbitlang/async/process",
+  "moonbitlang/async/shell",
+}
+----
+
+///|
+async fn request(
+  root : String,
+  meth : @http.RequestMethod,
+  path : String,
+  body? : Json,
+) -> Json {
+  let (res, data) = @async.with_timeout(5000, () => {
+    @http.request(
+      root + path,
+      meth,
+      { "Content-Type": "application/json" },
+      if body is Some(v) {
+        v.stringify()
+      } else {
+        ""
+      },
+    )
+  })
+  guard res.code == 200 || res.code == 201 else {
+    fail(path + " " + data.text())
+  }
+  data.json()
+}
+
+///|
+fn stat(text : String, key : String) -> Int32 raise {
+  for line in text.split("\n") {
+    for part in line.split(" ") {
+      if part.strip_prefix(key + "=") is Some(value) {
+        return @string.parse_int(value)
+      }
+    }
+  }
+  fail("missing " + key)
+}
+
+///|
+/// Keep four independent receivers on two timelines. Audio is never sent to
+/// a sound card. Optional ffplay uses SDL's dummy output for format changes.
+async fn main {
+  let count = @string.parse_int(@env.args().get(1).unwrap_or("3000"))
+  guard count >= 500 && count <= 90000 else {
+    fail("500..90000 packets per speaker")
+  }
+  let ffplay = @env.get_env_var("MOONPLAY_TEST_FFPLAY") == Some("1")
+  let work = @fs.tmpdir(prefix="moonplay-load")
+  defer @fs.rmdir(work, recursive=true)
+  let bin = @fs.realpath("_build/native/release/build")
+  for (track, rate, hz) in [("a", "44100", "523"), ("b", "48000", "659")] {
+    @shell.Cmd("ffmpeg", [
+      "-nostdin",
+      "-v",
+      "error",
+      "-f",
+      "lavfi",
+      "-i",
+      "sine=frequency=\{hz}:sample_rate=\{rate}:duration=6",
+      "-ac",
+      "2",
+      "-sample_fmt",
+      "s16",
+      work + "/" + track + ".flac",
+    ]).run(timeout_ms=10000)
+  }
+  let a : Json = { "kind": "file", "uri": "a.flac" }
+  let b : Json = { "kind": "file", "uri": "b.flac" }
+  @async.with_timeout(25000 + count * 28, () => {
+    @async.with_task_group() <| group => {
+      let (log, stdout) = @process.read_from_process()
+      defer log.close()
+      let server = @process.spawn(
+        group,
+        bin + "/server/cmd/cmd.exe",
+        ["0", "0"],
+        stdout~,
+        no_wait=true,
+        cwd=work,
+        inherit_env=false,
+        extra_env={ "MOONPLAY_TEST_TONE": "0", "MOONPLAY_LIBRARY_ROOT": work },
+      )
+      guard log.read_until("\n") is Some(line) &&
+        line.split(" ").to_array() is ["moonplay", url, ..] &&
+        url.strip_prefix("ws://127.0.0.1:") is Some(endpoint) &&
+        endpoint.strip_suffix("/moonplay") is Some(port) else {
+        fail("missing server port")
+      }
+      let root = "http://127.0.0.1:\{port}/api/v1"
+      ignore(
+        request(root, Patch, "/groups/default", body={
+          "playlist": { "tracks": [a, b], "repeat": "all" },
+          "playback_state": "playing",
+          "dsp": { "crossfade_ms": 180, "gain_db": -2 },
+        }),
+      )
+      ignore(
+        request(root, Post, "/groups", body={
+          "id": "study",
+          "playlist": { "tracks": [b, a], "repeat": "all" },
+          "playback_state": "playing",
+        }),
+      )
+      async fn assign_rooms(swapped : Bool) -> Unit {
+        let rooms : Json = if swapped {
+          { "default": ["a", "d"], "study": ["c", "b"] }
+        } else {
+          { "default": ["a", "b"], "study": ["c", "d"] }
+        }
+        ignore(request(root, Put, "/topology", body={ "topology": rooms }))
+      }
+      assign_rooms(false)
+      let clients = []
+      for
+        (key, codec) in [
+          ("a", "16"),
+          ("b", "flac24"),
+          ("c", "opus"),
+          ("d", "flac16"),
+        ] {
+        let dest = if ffplay && key == "a" { "play" } else { "-" }
+        clients.push(
+          (
+            key,
+            group.spawn(() => {
+              let run = @shell.Cmd(
+                bin + "/speaker/cmd/cmd.exe",
+                [
+                  "127.0.0.1",
+                  port.to_owned(),
+                  count.to_string(),
+                  dest,
+                  codec,
+                  key,
+                ],
+                cwd=work,
+                inherit_env=false,
+                env={
+                  "PATH": @env.get_env_var("PATH").unwrap_or("/usr/bin:/bin"),
+                  "MOONPLAY_CONTINUOUS": "1",
+                  "MOONPLAY_RETRIES": "0",
+                  "SDL_AUDIODRIVER": "dummy",
+                  "SDL_VIDEODRIVER": "dummy",
+                },
+              ).output(timeout_ms=20000 + count * 28)
+              guard run.exit_code() == 0 else { fail(key + " " + run.stderr()) }
+              run.stdout()
+            }),
+          ),
+        )
+      }
+      @async.with_timeout(7000, () => {
+        for ;; {
+          let snap = request(root, Get, "/snapshot")
+          if snap is { "speakers": Object(devices), .. } &&
+            ["a", "b", "c", "d"]
+            .iter()
+            .all(id => devices.get(id) is Some({ "online": true, .. })) {
+            break
+          }
+          @async.sleep(40)
+        }
+      })
+      let cycles = (count / 500).max(1)
+      for i in 0..<cycles {
+        let group_id = if i % 2 == 0 { "default" } else { "study" }
+        let control = "/groups/" + group_id + "/control"
+        @async.sleep(1450)
+        ignore(request(root, Post, control, body={ "command": "next" }))
+        @async.sleep(1100)
+        assign_rooms(i % 2 == 0)
+        @async.sleep(900)
+        ignore(request(root, Post, control, body={ "command": "pause" }))
+        @async.sleep(310)
+        ignore(request(root, Post, control, body={ "command": "play" }))
+        @async.sleep(1000)
+        ignore(
+          request(root, Post, control, body={
+            "command": "seek",
+            "position_ms": 4150,
+          }),
+        )
+        @async.sleep(3100)
+        let snap = request(root, Get, "/snapshot")
+        guard snap is { "speakers": Object(devices), .. } &&
+          ["a", "b", "c", "d"]
+          .iter()
+          .all(id => devices.get(id) is Some({ "online": true, .. })) else {
+          fail("client offline on cycle \{i}")
+        }
+      }
+      for (key, client) in clients {
+        let report = client.wait()
+        println(key + " " + report.trim().to_owned())
+        assert_eq(stat(report, "chunks"), count)
+        assert_eq(stat(report, "retries"), 0)
+        assert_eq(stat(report, "dropped"), 0)
+        assert_eq(stat(report, "late_kept"), 0)
+        assert_true(
+          stat(report, "udp_samples") > 0 && stat(report, "ws_samples") > 0,
+        )
+        // The negotiated output stays fixed per speaker. The room resamples
+        // across the 44.1 / 48 kHz source transitions and group transfers.
+        let hz = if key == "a" || key == "b" { 44100 } else { 48000 }
+        assert_true(report.contains("PCM \{hz} Hz"))
+        assert_eq(stat(report, "frames"), count * (hz / 50))
+      }
+      assert_true(server.try_wait() is None)
+      println(
+        "Two rooms, \{4*count} packets delivered, \{cycles} control cycles.",
+      )
+    }
+  })
+}

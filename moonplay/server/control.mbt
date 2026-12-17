@@ -31,36 +31,12 @@ async fn read_command(body : &@io.Reader) -> Json {
 }
 
 ///|
-/// The local control subset queues validated commands on the same writer as
-/// media. Success means queued, client/state reports the applied values.
-async fn Multiroom::speaker_command(
-  self : Multiroom,
-  id : String,
-  value : Json,
-  conn : @http.ServerConnection,
-) -> Unit {
-  let command = @core.PlayerCommand::decode(value) catch {
-    _ =>
-      return reply_json(conn, 400, "Bad Request", { "code": "invalid_command" })
-  }
-  guard self.player(id) is Some(player) && !player.closed else {
-    return reply_json(conn, 404, "Not Found", { "code": "speaker_offline" })
-  }
-  guard player.command(command, @transport.now_us()) else {
-    return reply_json(conn, 503, "Service Unavailable", { "code": "queue_full" })
-  }
-  reply_json(conn, 200, "OK", {
-    "speaker_id": Json(id),
-    "command": command.encode(),
-  })
-}
-
-///|
 fn Player::update_state(
   self : Player,
   msg : @core.Message,
   now~ : Int64 = 0L,
 ) -> Unit {
+  let was_available = self.available
   self.ready_at = 0L
   let state = msg.payload.get("player")
   match msg.payload.get("available") {
@@ -77,15 +53,55 @@ fn Player::update_state(
   if !self.available {
     self.waiting.clear()
   }
+  if was_available != self.available && self.audio() {
+    self.session.changes += 1
+    self.flush()
+    self.send_control({
+      kind: "stream/clear",
+      payload: { "roles": ["player"] },
+    })
+  }
   if state is Some(Object(fields)) {
+    let mut report = self.reported
+    if fields.get("disruptions") is Some(raw) {
+      let n : Int32 = @json.from_json(raw) catch { _ => -1 }
+      if n >= 0 {
+        if n > self.disruptions {
+          self.pressure = true
+        }
+        self.disruptions = n
+      }
+    }
+    if fields.get("channel_role") is Some(String(role)) &&
+      @core.normalize_channel_role(role) is Some(v) {
+      report = { ..report, role: Some(v), }
+      if acknowledged(self.pending_role, v, now) {
+        self.pending_role = None
+        self.role = v
+      }
+    }
     if fields.get("acoustic_delay_us") is Some(raw) {
-      self.acoustic_delay_us = delay_value(raw, self.acoustic_delay_us)
+      let n = delay_value(raw, -1)
+      if n >= 0 {
+        report = { ..report, delay: Some(n), }
+      }
+      if n >= 0 && acknowledged(self.pending_delay, n, now) {
+        self.acoustic_delay_us = n
+        self.pending_delay = None
+      }
     }
     if fields.get("audio_latency_us") is Some(raw) {
-      self.audio_latency_us = delay_value(raw, self.audio_latency_us)
+      let latency = delay_value(raw, self.audio_latency_us)
+      if latency != self.audio_latency_us {
+        self.session.changes += 1
+      }
+      self.audio_latency_us = latency
     }
     if fields.get("volume") is Some(v) {
       let n : Int32 = @json.from_json(v) catch { _ => -1 }
+      if n >= 0 && n <= 100 {
+        report = { ..report, volume: Some(n), }
+      }
       if n >= 0 && n <= 100 && acknowledged(self.pending_volume, n, now) {
         self.pending_volume = None
         self.volume = n
@@ -93,11 +109,13 @@ fn Player::update_state(
     }
     if fields.get("muted") is Some(raw) && raw is (True | False) {
       let muted = raw is True
+      report = { ..report, muted: Some(muted), }
       if acknowledged(self.pending_mute, muted, now) {
         self.pending_mute = None
         self.muted = muted
       }
     }
+    self.reported = report
     if fields.get("state") is Some(String(value)) {
       self.state = value
     }
@@ -115,7 +133,7 @@ fn Room::speaker_snapshot(self : Room) -> Json {
       "speaker_id": Json(id),
       "id": Json(id),
       "name": Json(p.name),
-      "roles": ["player@v1"],
+      "roles": Json(p.roles),
       "codec": Json(p.format.codec),
       "channel_role": Json(p.role),
       "group_id": Json(self.id),
@@ -123,6 +141,8 @@ fn Room::speaker_snapshot(self : Room) -> Json {
       "audio_latency_us": Json(p.audio_latency_us),
       "buffer_capacity_bytes": Json(p.advertised_capacity),
       "online": true,
+      "reported": p.reported.json(),
+      "pending_commands": p.pending_commands(),
       "available": Json(p.available),
       "volume": Json(p.volume),
       "muted": Json(p.muted),

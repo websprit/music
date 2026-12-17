@@ -195,8 +195,15 @@ async fn main {
     (bin + "aarch64-linux-android28-clang", bin + "llvm-ar")
   }
   let generated = generate_c(stage)
+  let opus = @env.get_env_var("MOONPLAY_OPUS_SOURCE")
+  if opus is Some(_) {
+    let cmd = ["run", "--target", "native", "opus_build.mbtx", "--", stage, cc]
+    cmd.append(flags)
+    @shell.Cmd("moon", cmd).run()
+  }
   let sources = [
     generated, "server/embed/bridge.c", "core/opus/opus.c", "core/transport/clock.c",
+    "core/transport/qos.c",
   ]
   let event = if apple { "kqueue" } else { "epoll" }
   let watch = if apple { "watch_kqueue" } else { "watch_inotify" }
@@ -257,6 +264,9 @@ async fn main {
     jobs.push(() => {
       let obj = stage + "/part-\{i}.o"
       let cmd = flags.copy()
+      if opus is Some(_) && source == "core/opus/opus.c" {
+        cmd.push("-DMOONPLAY_STATIC_OPUS_ENCODER")
+      }
       cmd.append([
         "-O1",
         "-fPIC",
@@ -276,6 +286,11 @@ async fn main {
     })
   }
   let objects = @async.all(jobs, max_concurrent=6)
+  for name in @fs.readdir(stage) {
+    if name.has_prefix("opus-") && name.has_suffix(".o") {
+      objects.push(stage + "/" + name)
+    }
+  }
   let archive = dir + "/libmoonplay_server.a"
   let temp = dir + "/new.a"
   @fs.remove(temp, allow_missing=true)
@@ -298,6 +313,11 @@ async fn main {
   link.append(["-o", dir + "/host"])
   @shell.Cmd(cc, link).run()
   @fs.rename(temp, archive, replace=true)
+  if opus is Some(root) {
+    @fs.write_file(dir + "/OPUS-COPYING", @fs.read_file(root + "/COPYING"))
+  } else {
+    @fs.remove(dir + "/OPUS-COPYING", allow_missing=true)
+  }
   for name in ["moonplay_server.h", "module.modulemap"] {
     @fs.write_file(
       dir + "/include/" + name,

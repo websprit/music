@@ -9,3 +9,15 @@ pub fn bearer(token : String) -> String raise {
   }
   "Bearer " + token
 }
+
+///|
+/// All code units of equal-length secrets are compared before returning.
+pub fn matches_header(expected : String?, actual : String?) -> Bool {
+  guard expected is Some(a) else { return true }
+  guard actual is Some(b) && a.length() == b.length() else { return false }
+  let mut diff = 0
+  for i in 0..<a.length() {
+    diff = diff | (a[i].to_int() ^ b[i].to_int())
+  }
+  diff == 0
+}

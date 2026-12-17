@@ -1,0 +1,18 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "moonplay/speaker/relay"
+
+import {
+  "moonbitlang/core/json",
+  "moonplay/server",
+}
+
+// Values
+pub async fn run(async () -> Bytes?, port? : Int32, udp_port? : Int32, bind_ip? : String, server_id? : String, name? : String, control_token? : String, device_token? : String, discovery_name? : String, pair? : (String, String), on_ready? : async (@server.Listening) -> Unit) -> @json.Json
+
+// Errors
+
+// Types and methods
+
+// Type aliases
+
+// Traits

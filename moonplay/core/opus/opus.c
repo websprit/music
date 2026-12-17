@@ -3,7 +3,7 @@
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#else
+#elif !defined(ESP_PLATFORM)
 #include <dlfcn.h>
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
@@ -34,6 +34,7 @@ typedef struct {
     OpusEncoder *encoder;
     OpusDecoder *decoder;
     void (*destroy_encoder)(OpusEncoder *);
+    int (*ctl)(OpusEncoder *, int, ...);
     void (*destroy_decoder)(OpusDecoder *);
     int (*encode)(OpusEncoder *, const int16_t *, int, unsigned char *, int32_t);
     int (*decode)(OpusDecoder *, const unsigned char *, int32_t, int16_t *, int, int);
@@ -49,7 +50,7 @@ static void release_codec(void *data) {
     if (codec->library) {
 #ifdef _WIN32
         FreeLibrary((HMODULE)codec->library);
-#else
+#elif !defined(ESP_PLATFORM)
         dlclose(codec->library);
 #endif
     }
@@ -58,6 +59,10 @@ static void release_codec(void *data) {
 static void *symbol(void *library, const char *name) {
 #ifdef _WIN32
     return (void *)GetProcAddress((HMODULE)library, name);
+#elif defined(ESP_PLATFORM)
+    (void)library;
+    (void)name;
+    return NULL;
 #else
     return dlsym(library, name);
 #endif
@@ -72,8 +77,8 @@ static void *open_library(void) {
         if (lib)
             return (void *)lib;
     }
-#elif defined(__APPLE__) && !TARGET_OS_OSX
-    // An iOS host can link libopus statically. Never search desktop paths.
+#elif defined(ESP_PLATFORM) || (defined(__APPLE__) && !TARGET_OS_OSX)
+    // Embedded and iOS hosts can link libopus statically.
     return NULL;
 #else
 #if defined(__APPLE__)
@@ -133,6 +138,7 @@ Codec *moonplay_opus_new(int32_t encode, int32_t bitrate) {
             ctl(c->encoder, 4027 /* GET_LOOKAHEAD */, &lookahead))
             return c;
         c->lookahead = lookahead;
+        c->ctl = ctl;
     } else {
         c->library = open_library();
         if (!c->library)
@@ -152,6 +158,12 @@ Codec *moonplay_opus_new(int32_t encode, int32_t bitrate) {
 MOONBIT_FFI_EXPORT
 int32_t moonplay_opus_lookahead(Codec *c) { return c->lookahead; }
 
+MOONBIT_FFI_EXPORT
+int32_t moonplay_opus_bitrate(Codec *c, int32_t rate) {
+    if (!c->encoder || !c->ctl || rate < 6000 || rate > 510000) return -1;
+    return c->ctl(c->encoder, 4002, rate);
+}
+
 // Both buffers are borrowed for the duration of this call. Use an aligned
 // sample buffer and explicit LE conversion (the libopus ABI is native-endian).
 MOONBIT_FFI_EXPORT
@@ -169,9 +181,9 @@ int32_t moonplay_opus_process(Codec *c, const uint8_t *input, uint8_t *output) {
         }
         return c->encode(c->encoder, pcm, 960, output, cap);
     }
-    if (!c->decoder || len < 1 || cap < (int)sizeof(pcm))
+    if (!c->decoder || cap < (int)sizeof(pcm))
         return -1;
-    int frames = c->decode(c->decoder, input, len, pcm, 960, 0);
+    int frames = c->decode(c->decoder, len ? input : NULL, len, pcm, 960, 0);
     if (frames != 960)
         return -1;
     for (int i = 0; i < 1920; ++i) {

@@ -2,7 +2,7 @@
 /// Unauthenticated service information. The calling application decides
 /// whether to connect. Discovery itself never handles a credential.
 #derive(Eq, ToJson)
-pub struct Endpoint {
+pub(all) struct Endpoint {
   name : String
   server_id : String?
   host : String
@@ -37,10 +37,14 @@ fn read_text(data : BytesView) -> Map[String, String] raise {
 ///|
 /// Match all four records in the same datagram and require the advertised
 /// A record to match the UDP sender. Never follow an advertised redirect.
-fn parse_reply(data : Bytes, sender : @socket.Addr) -> Array[Endpoint] raise {
-  guard !sender.is_ipv6() && sender.port() == 5353 && usable(sender.ip()) else {
-    return []
-  }
+pub fn parse_reply(
+  data : Bytes,
+  ip : UInt32,
+  port : Int32,
+  speaker~ : Bool = false,
+) -> Array[Endpoint] raise {
+  let domain = if speaker { SPEAKER_SERVICE } else { SERVICE }
+  guard port == 5353 && usable(ip) else { return [] }
   let packet = Packet::parse(data)
   guard packet.id == 0 && (packet.flags & 0x8000) != 0 else { return [] }
   let cursor = packet.cursor
@@ -61,15 +65,15 @@ fn parse_reply(data : Bytes, sender : @socket.Addr) -> Array[Endpoint] raise {
       continue
     }
     match kind {
-      12 if owner == SERVICE => {
+      12 if owner == domain => {
         let instance = cursor.name()
-        if instance.to_lower().has_suffix("." + SERVICE) &&
+        if instance.to_lower().has_suffix("." + domain) &&
           instance.split(".").count() == 4 &&
           instance.before(".") is Some(label) {
           instances[instance.to_lower()] = label.to_owned()
         }
       }
-      33 if owner.has_suffix("." + SERVICE) => {
+      33 if owner.has_suffix("." + domain) => {
         ignore(cursor.take(4))
         let port = cursor.u16()
         let host = cursor.name().to_lower()
@@ -77,11 +81,11 @@ fn parse_reply(data : Bytes, sender : @socket.Addr) -> Array[Endpoint] raise {
           services[owner] = (port, host)
         }
       }
-      16 if owner.has_suffix("." + SERVICE) =>
+      16 if owner.has_suffix("." + domain) =>
         texts[owner] = read_text(cursor.take(size))
       1 => {
         guard size == 4 else { fail("invalid DNS A record") }
-        if cursor.u32() == sender.ip() {
+        if cursor.u32() == ip {
           addresses[owner] = true
         }
       }
@@ -101,13 +105,21 @@ fn parse_reply(data : Bytes, sender : @socket.Addr) -> Array[Endpoint] raise {
     let auth = txt.get_or_default("auth", "unknown")
     guard auth is ("none" | "bearer" | "unknown") else { continue }
     let name = txt.get_or_default("name", label)
-    guard !name.trim().is_empty() else { continue }
-    let server_id = txt.get("server_id")
-    if server_id is Some(id) &&
-      (id.trim().is_empty() || @utf8.encode(id).length() > 128) {
+    guard !name.trim().is_empty() && !name.iter().any(c => c.is_control()) else {
       continue
     }
-    let host = sender.to_string().before(":").unwrap().to_owned()
+    let server_id = txt.get("server_id")
+    if server_id is Some(id) &&
+      (
+        id.trim().is_empty() ||
+        id.iter().any(c => c.is_control()) ||
+        @utf8.encode(id).length() > 128
+      ) {
+      continue
+    }
+    let host = [ip >> 24, (ip >> 16) & 255U, (ip >> 8) & 255U, ip & 255U]
+      .map(n => n.to_string())
+      .join(".")
     results.push({ name, server_id, host, port, auth, path: @core.WS_PATH, })
   }
   results

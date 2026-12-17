@@ -35,21 +35,9 @@ fn Access::new(
 }
 
 ///|
-/// All code units of equal-length secrets are compared before returning.
-fn matches_header(expected : String?, actual : String?) -> Bool {
-  guard expected is Some(a) else { return true }
-  guard actual is Some(b) && a.length() == b.length() else { return false }
-  let mut diff = 0
-  for i in 0..<a.length() {
-    diff = diff | (a[i].to_int() ^ b[i].to_int())
-  }
-  diff == 0
-}
-
-///|
 fn Access::authorized(self : Access, req : @http.Request) -> Bool {
   let token = if req.path == @core.WS_PATH { self.device } else { self.control }
-  matches_header(token, req.headers.get("authorization"))
+  @transport.matches_header(token, req.headers.get("authorization"))
 }
 
 ///|

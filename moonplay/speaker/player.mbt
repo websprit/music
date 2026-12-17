@@ -20,6 +20,7 @@ pub(all) struct Report {
   ws_samples : Int32
   correction_ppm : Double
   hard_adjustments : Int32
+  concealed : Int32
 }
 
 ///|
@@ -34,8 +35,9 @@ priv struct Queued {
 priv struct Player {
   queue : @aqueue.Queue[Queued?]
   mut sync : Sync
-  output : Output
+  output : @render.Output
   mut format : @core.AudioFormat?
+  mut mono : Bool
   mut decoder : @opus.Decoder?
   mut flac : @flac.Stream?
   mut generation : Int32
@@ -52,6 +54,13 @@ priv struct Player {
   mut started : Bool
   playout : Playout?
   mut adaptive : Adaptive?
+  mut host : Device?
+  mut request_focus : (() -> Bool)?
+  mut controls : Bool
+  mut last_sender : String?
+  mut room_eq : Json
+  mut eq : @dsp.Processor?
+  mut concealed : Int32
 }
 
 ///|
@@ -59,10 +68,18 @@ fn Player::new(playout? : Playout, keep_late~ : Bool = false) -> Player {
   {
     playout,
     adaptive: None,
+    host: None,
+    request_focus: None,
+    controls: false,
+    last_sender: None,
+    room_eq: {},
+    eq: None,
+    concealed: 0,
     queue: @aqueue.Queue(kind=Blocking(256)),
     sync: Sync::new(),
-    output: Output::new(),
+    output: @render.Output::new(),
     format: None,
+    mono: false,
     decoder: None,
     flac: None,
     generation: 0,
@@ -106,10 +123,16 @@ fn Player::clear(self : Player) -> Unit raise {
 ///|
 fn Player::enqueue(self : Player, frame : @core.Frame) -> Unit raise {
   if frame.kind != @core.AUDIO_CHUNK {
+    if self.host is Some(host) {
+      (host.on_data)(frame)
+    }
+    return
+  }
+  if self.output.lost {
     return
   }
   guard self.format is Some(format) else { fail("audio before stream/start") }
-  if !valid_time(frame.timestamp_us) {
+  if !@clock.valid_time(frame.timestamp_us) {
     fail("invalid audio timestamp")
   }
   if self.last_pts is Some(last) && frame.timestamp_us <= last {
@@ -117,12 +140,46 @@ fn Player::enqueue(self : Player, frame : @core.Frame) -> Unit raise {
     return
   }
   let frame : @core.Frame = if self.decoder is Some(decoder) {
+    if self.last_pts is Some(last) && !self.keep_late {
+      let gap = frame.timestamp_us - last
+      if gap is (40000L | 60000L) {
+        for i in 1..<(gap / 20000L).to_int() {
+          let fill : @core.Frame = {
+            ..frame,
+            timestamp_us: last + i.to_int64() * 20000L,
+            payload: decoder.conceal()[:],
+          }
+          self.queue_pcm(format, fill)
+          self.concealed += 1
+        }
+      }
+    }
     { ..frame, payload: decoder.decode(frame.payload)[:], }
   } else if self.flac is Some(stream) {
     { ..frame, payload: stream.decode(frame.payload)[:], }
+  } else if self.mono {
+    let width = format.bit_depth / 8
+    guard frame.payload.length() > 0 &&
+      frame.payload.length() % width == 0 &&
+      frame.payload.length() <= 524288 else {
+      fail("invalid mono PCM")
+    }
+    let samples = Bytes::makei(frame.payload.length() * 2, i => {
+      frame.payload[i / (2 * width) * width + i % width]
+    })
+    { ..frame, payload: samples[:], }
   } else {
     frame
   }
+  self.queue_pcm(format, frame)
+}
+
+///|
+fn Player::queue_pcm(
+  self : Player,
+  format : @core.AudioFormat,
+  frame : @core.Frame,
+) -> Unit raise {
   let frames = format.pcm_frames(frame.payload)
   let item : Queued = { format, frame, frames, generation: self.generation, }
   if frame.payload.length() > 1048576 - self.queued_bytes ||
@@ -192,7 +249,10 @@ async fn Player::play(
         continue
       }
     }
-    let rendered = self.output.render(item.frame, item.format.bit_depth)
+    let rendered = self.output.render(
+      self.equalize(item.frame, item.format.bit_depth),
+      item.format.bit_depth,
+    )
     let data = if self.playout is Some(p) {
       let adaptive = match self.adaptive {
         Some(a) => a
@@ -260,6 +320,7 @@ async fn Player::play(
     last_pts_us: progress.last,
     correction_ppm,
     hard_adjustments: progress.hard_adjustments,
+    concealed: self.concealed,
     dropped: self.late +
     self.out_of_order +
     self.queue_overruns +

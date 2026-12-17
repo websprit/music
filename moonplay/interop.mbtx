@@ -14,6 +14,19 @@ import {
 ----
 
 ///|
+fn positive_counter(output : String, name : String) -> Bool {
+  let prefix = name + "="
+  for line in output.split("\n") {
+    for entry in line.trim().split(" ") {
+      if entry.strip_prefix(prefix) is Some(value) {
+        return (@string.parse_int(value) catch { _ => 0 }) > 0
+      }
+    }
+  }
+  false
+}
+
+///|
 /// This optional check runs the original projects' existing binaries. Keep
 /// Reference logs and state in a temporary directory, with no physical sink.
 async fn free_port() -> Int32 {
@@ -64,13 +77,14 @@ async fn cpp_test(
   work : String,
   token : String,
 ) -> Unit {
-  let port = free_port()
-  let base = "http://127.0.0.1:\{port}"
   @async.with_task_group() <| group => {
+    let (log, stdout) = @process.read_from_process()
+    defer log.close()
     let server = @process.spawn(
       group,
       server_bin,
-      [port.to_string(), "0"],
+      ["0", "0"],
+      stdout~,
       cwd=work,
       no_wait=true,
       inherit_env=false,
@@ -81,6 +95,15 @@ async fn cpp_test(
         "MOONPLAY_DEVICE_TOKEN": token,
       },
     )
+    let line = @async.with_timeout(10000, () => log.read_until("\n"))
+    guard line is Some(greeting) &&
+      greeting.split(" ").to_array() is ["moonplay", url, ..] &&
+      url.strip_prefix("ws://127.0.0.1:") is Some(endpoint) &&
+      endpoint.strip_suffix("/moonplay") is Some(value) else {
+      fail("missing server address")
+    }
+    let port = @string.parse_int(value)
+    let base = "http://127.0.0.1:\{port}"
     ready(server, base, token)
     let tasks = []
     for codec in ["pcm", "flac", "opus"] {
@@ -235,8 +258,8 @@ async fn rust_test(
           let report = out.stdout()
           guard report.contains("chunks=100 frames=96000") &&
             report.contains("dropped=0") &&
-            !report.contains("udp_samples=0") &&
-            !report.contains("ws_samples=0") else {
+            positive_counter(report, "udp_samples") &&
+            positive_counter(report, "ws_samples") else {
             fail("Rust -> moonplay \{codec} \{report}")
           }
           let size = if codec.has_suffix("24") { 576000 } else { 384000 }

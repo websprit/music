@@ -10,16 +10,55 @@ import {
 ----
 
 ///|
+fn positive_counter(output : String, name : String) -> Bool {
+  let prefix = name + "="
+  for line in output.split("\n") {
+    for entry in line.trim().split(" ") {
+      if entry.strip_prefix(prefix) is Some(value) {
+        return (@string.parse_int(value) catch { _ => 0 }) > 0
+      }
+    }
+  }
+  false
+}
+
+///|
 /// Link a plain C client to the MoonBit archive. Use a temporary directory
 /// for both the optional state file and all received audio.
 async fn main {
   let work = @fs.tmpdir(prefix="moonplay-host")
   defer @fs.rmdir(work, recursive=true)
   let exe = work + "/host"
+  let ring = work + "/ring"
+  @shell.Cmd(@env.get_env_var("CC").unwrap_or("cc"), [
+    "-std=c11", "-Wall", "-Wextra", "-Werror", "speaker/portaudio/tests/ring.c",
+    "-o", ring,
+  ]).run()
+  @shell.Cmd(ring, []).run()
   let build = "_build/native/release/build/"
   @shell.Cmd("moon", [
     "build", "--target", "native", "--release", "--deny-warn", "server/embed", "speaker/cmd",
+    "speaker/embed", "speaker/espidf/engine", "speaker/relay/cmd",
   ]).run()
+  let home = @env.get_env_var("MOON_HOME").unwrap_or(
+    @env.get_env_var("HOME").unwrap() + "/.moon",
+  )
+  @shell.Cmd(@env.get_env_var("CC").unwrap_or("cc"), [
+    "-std=c11",
+    "-O2",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-I" + home + "/include",
+    "speaker/espidf/tests/engine.c",
+    build + "speaker/espidf/engine/engine.a",
+    "-lm",
+    "-ldl",
+    "-o",
+    work + "/board",
+  ]).run()
+  @shell.Cmd(work + "/board", []).run()
+  println("PortAudio ring and ESP receiver host checks passed")
   @shell.Cmd(@env.get_env_var("CC").unwrap_or("cc"), [
     "-std=c11",
     "-O2",
@@ -36,6 +75,36 @@ async fn main {
     exe,
   ]).run()
   @shell.Cmd(exe, [work + "/rooms.json"]).run(timeout_ms=15000)
+  @shell.Cmd(exe, ["--local"]).run(timeout_ms=8000)
+  let receiver = work + "/receiver"
+  @shell.Cmd(@env.get_env_var("CC").unwrap_or("cc"), [
+    "-std=c11",
+    "-O2",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-Ispeaker/embed/include",
+    "speaker/embed/examples/host.c",
+    build + "speaker/embed/embed.a",
+    "-lm",
+    "-pthread",
+    "-ldl",
+    "-o",
+    receiver,
+  ]).run()
+  @async.with_timeout(18000, () => {
+    @async.with_task_group() <| group => {
+      let (log, stdout) = @process.read_from_process()
+      defer log.close()
+      let host = @process.spawn(group, exe, ["--stream"], stdout~)
+      guard log.read_until("\n") is Some(line) &&
+        line.trim().split(" ").to_array() is ["ready", port, _] else {
+        fail("sender not ready")
+      }
+      @shell.Cmd(receiver, [port.to_owned()]).run(timeout_ms=10000)
+      assert_eq(host.wait(), 0)
+    }
+  })
   @async.with_timeout(18000, () => {
     @async.with_task_group() <| group => {
       let (log, stdout) = @process.read_from_process()
@@ -62,7 +131,8 @@ async fn main {
       assert_true(
         stats.contains("chunks=40 frames=38400") &&
         stats.contains("dropped=0") &&
-        !stats.contains("udp_samples=0"),
+        positive_counter(stats, "udp_samples") &&
+        positive_counter(stats, "ws_samples"),
       )
       let sound = @fs.read_file(path).binary()
       assert_eq(sound.length(), 38400 * 4)
@@ -78,5 +148,80 @@ async fn main {
       assert_eq(host.wait(), 0)
       println("moonplay host -> FLAC16 -> speaker: 38400 stereo frames matched")
     }
+  })
+  relay_pair(build, work)
+}
+
+///|
+/// Exercise the real stdin pipe (including a split frame) and drain the last
+/// packet at EOF. Each process uses its own transport and playout clock.
+async fn relay_pair(build : String, work : String) -> Unit {
+  @async.with_timeout(15000, () => {
+    @async.with_task_group() <| group => {
+      let (log, stdout) = @process.read_from_process()
+      defer log.close()
+      let (stdin, audio) = @process.write_to_process()
+      let host = @process.spawn(
+        group,
+        build + "speaker/relay/cmd/cmd.exe",
+        ["0", "0", "east", "west"],
+        stdout~,
+        stdin~,
+        inherit_env=false,
+        extra_env={ "MOONPLAY_DEVICE_TOKEN": "link" },
+      )
+      guard log.read_until("\n") is Some(line) &&
+        line.split("/ui").to_array()[0].split(":").to_array() is [_, _, port] else {
+        fail("relay did not report a port")
+      }
+      let mut timeline = ""
+      for side, id in ["east", "west"] {
+        group.spawn_bg(() => {
+          let dest = work + "/" + id + ".pcm"
+          let codec = if side == 0 { "16" } else { "flac16" }
+          let capture = @shell.Cmd(
+            build + "speaker/cmd/cmd.exe",
+            ["127.0.0.1", port.to_owned(), "25", dest, codec, id],
+            inherit_env=false,
+            env={ "MOONPLAY_DEVICE_TOKEN": "link" },
+          ).output(timeout_ms=11000)
+          guard capture.exit_code() == 0 else { fail(capture.stderr()) }
+          let stats = capture.stdout()
+          assert_true(
+            stats.contains("chunks=25 frames=24000") &&
+            stats.contains("dropped=0"),
+          )
+          guard stats.split("first_pts_us=").to_array() is [_, pts] else {
+            fail(stats)
+          }
+          let span = pts.split(" udp_samples").to_array()[0].to_owned()
+          if timeline.is_empty() {
+            timeline = span
+          } else {
+            assert_eq(span, timeline)
+          }
+          assert_true(
+            @fs.read_file(dest).binary() ==
+            Bytes::make(96000, if side == 0 { 0x31 } else { 0x24 }),
+          )
+        })
+      }
+      {
+        defer audio.close()
+        let raw = Bytes::makei(96000, i => if i % 4 < 2 { 0x31 } else { 0x24 })
+        audio.write(raw[:4097])
+        @async.sleep(12)
+        audio.write(raw[4097:])
+      }
+      assert_eq(host.wait(), 0)
+      guard log.read_until("\n") is Some(status) &&
+        status.contains("\"received_frames\":24000") &&
+        status.contains("\"dropped_frames\":0") else {
+        fail("live input did not drain")
+      }
+    }
+    println(
+      "moonplay relay -> PCM left + FLAC16 right: both 24000 frames matched",
+    )
   })
 }

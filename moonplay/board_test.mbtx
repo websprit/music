@@ -1,0 +1,182 @@
+----
+import {
+  "moonbitlang/core/env",
+  "moonbitlang/core/encoding/base64",
+  "moonbitlang/async",
+  "moonbitlang/async/fs",
+  "moonbitlang/async/http",
+  "moonbitlang/async/process",
+  "moonbitlang/async/socket",
+}
+----
+
+///|
+/// Run the ESP32 binary on Espressif QEMU. The isolated test image boots
+/// with no credentials. The host sends the token only over its private UART.
+async fn main {
+  let base = "_build/esp32-test/"
+  let work = @fs.tmpdir(prefix="moonplay-esp")
+  defer @fs.rmdir(work, recursive=true)
+  let image = work + "/flash.bin"
+  @fs.write_file(image, Bytes::make(2097152, 0xff))
+  let rom = @fs.open(image, mode=ReadWrite)
+  {
+    defer rom.close()
+    for
+      (offset, file) in [
+        (4096L, "bootloader/bootloader.bin"),
+        (32768L, "partition_table/partition-table.bin"),
+        (65536L, "moonplay_qemu.bin"),
+      ] {
+      rom.write_at(@fs.read_file(base + file).binary(), position=offset)
+    }
+  }
+  let args = @env.args()
+  let modes = if args.length() > 1 { [args[1]] } else { ["dial", "listen"] }
+  let codecs = if args.length() > 2 {
+    [args[2]]
+  } else if @env.get_env_var("MOONPLAY_VERIFY_OPUS") == Some("1") {
+    ["pcm", "flac", "opus"]
+  } else {
+    ["pcm", "flac"]
+  }
+  for mode in modes {
+    for codec in codecs {
+      guard mode is ("dial" | "listen") && codec is ("pcm" | "flac" | "opus") else {
+        fail("expected dial|listen and pcm|flac|opus")
+      }
+      @async.with_timeout(45000, () => run_board(image, mode, codec))
+    }
+  }
+}
+
+///|
+async fn status(port : String, token : String, resource : String) -> Json {
+  let (header, data) = @http.request(
+    "http://127.0.0.1:" + port + "/api/v1/" + resource,
+    Get,
+    { "Authorization": "Bearer " + token },
+    "",
+  )
+  guard header.code == 200 &&
+    data.json() is { "speakers": { "board": device, .. }, .. } else {
+    fail("missing board")
+  }
+  device
+}
+
+///|
+async fn run_board(image : String, mode : String, codec : String) -> Unit {
+  let token = @base64.encode(@env.rand(24).unwrap(), url_safe=true)
+  let secret = @base64.encode(@env.rand(24).unwrap(), url_safe=true)
+  let bin = @env.get_env_var("MOONPLAY_QEMU").unwrap_or("qemu-system-xtensa")
+  let opts = [
+    "-M",
+    "esp32",
+    "-nographic",
+    "-monitor",
+    "none",
+    "-serial",
+    "stdio",
+    "-no-reboot",
+    "-snapshot",
+    "-drive",
+    "file=" + image + ",if=mtd,format=raw",
+  ]
+  let mut nic = "user,model=open_eth"
+  let params : Map[String, String] = {
+    "MOONPLAY_CONTROL_TOKEN": secret,
+    "MOONPLAY_DEVICE_TOKEN": token,
+    "MOONPLAY_SERVER_ID": "qemu-audio",
+  }
+  if mode == "listen" {
+    let sock = @socket.TcpServer(@socket.Addr::parse("127.0.0.1:0"))
+    let ext = sock.addr.port().to_string()
+    sock.close()
+    nic += ",hostfwd=tcp:127.0.0.1:\{ext}-:8929"
+    params["MOONPLAY_SPEAKER_HOST"] = "127.0.0.1"
+    params["MOONPLAY_SPEAKER_PORT"] = ext
+    params["MOONPLAY_SPEAKER_TOKEN"] = token
+    params["MOONPLAY_SPEAKER_ID"] = "board"
+  }
+  opts.append(["-nic", nic])
+  @async.with_task_group() <| group => {
+    let (log, tx) = @process.read_from_process()
+    defer log.close()
+    let host = @process.spawn(
+      group,
+      "_build/native/release/build/server/cmd/cmd.exe",
+      ["0", "0"],
+      stdout=tx,
+      no_wait=true,
+      inherit_env=false,
+      extra_env=params,
+    )
+    guard log.read_until("\n") is Some(line) &&
+      line.split(" ").to_array() is ["moonplay", url, ..] &&
+      url.strip_prefix("ws://127.0.0.1:") is Some(endpoint) &&
+      endpoint.strip_suffix("/moonplay") is Some(tcp) else {
+      fail("missing sender address")
+    }
+    let port = tcp.to_owned()
+    let (uart, stdout) = @process.read_from_process()
+    defer uart.close()
+    let (stdin, writer) = @process.write_to_process()
+    defer writer.close()
+    let device = @process.spawn(group, bin, opts, stdin~, stdout~, no_wait=true)
+    let mut played = false
+    while uart.read_until("\n") is Some(line) {
+      let msg = line.trim()
+      if msg.contains(token) {
+        fail("device token visible in log")
+      }
+      if msg.contains("BOARD") ||
+        @env.get_env_var("MOONPLAY_QEMU_TRACE") == Some("1") {
+        println("\{mode} \{codec} " + msg.to_owned())
+      }
+      if msg.contains("BOARD ready") {
+        let address = if mode == "dial" { port } else { "8929" }
+        writer.write("\{mode} \{address} \{codec} \{token}\n")
+      }
+      if msg.contains("BOARD packets=25 ") {
+        // Verify actual device DSP with a fixed 440 Hz source. The last
+        // packets must measure approximately -12 dB at the PCM callback.
+        let profile : Json = {
+          "enabled": true,
+          "preamp_db": -6,
+          "bands": [{ "freq_hz": 440, "q": 1, "gain_db": -6 }],
+        }
+        let (res, _) = @http.request(
+          "http://127.0.0.1:" + port + "/api/v1/speakers/board/room-eq",
+          Put,
+          {
+            "Authorization": "Bearer " + secret,
+            "Content-Type": "application/json",
+          },
+          profile.stringify(),
+        )
+        assert_eq(res.code, 200)
+        let device = status(port, secret, "snapshot")
+        let diag = status(port, secret, "diagnostics")
+        guard device is { "online": true, "codec": String(kind), .. } &&
+          kind == codec &&
+          diag is { "udp": true, .. } else {
+          fail(
+            "expected \{codec} with UDP, got \{device.stringify()} / \{diag.stringify()}",
+          )
+        }
+        played = true
+      }
+      if msg.contains("BOARD done") && played {
+        assert_true(device.try_wait() is None && host.try_wait() is None)
+        return
+      }
+      if msg.contains("BOARD failed") ||
+        msg.contains("abort() was called") ||
+        msg.contains("Guru Meditation") {
+        fail(msg.to_owned())
+      }
+    }
+    fail("emulator exited")
+  }
+}

@@ -3,27 +3,21 @@ package "moonplay/core/discovery"
 
 import {
   "moonbitlang/async/socket",
-  "moonbitlang/core/json",
+  "moonplay/core/mdns",
 }
 
 // Values
-pub async fn browse(String, timeout_ms? : Int32) -> Array[Endpoint]
+pub async fn browse(String, timeout_ms? : Int32, speaker? : Bool) -> Array[@mdns.Endpoint]
 
-pub async fn respond(@socket.Addr, String, bearer~ : Bool, server_id? : String, on_ready? : () -> Unit raise) -> Unit
+pub async fn respond(@socket.Addr, String, bearer~ : Bool, speaker? : Bool, server_id? : String, on_ready? : () -> Unit raise) -> Unit
+
+pub async fn watch(() -> String, speaker? : Bool, interval_ms? : Int32, timeout_ms? : Int32, on_change~ : (Array[@mdns.Endpoint]) -> Bool) -> Unit
 
 // Errors
 
 // Types and methods
-#derive(Eq, @json.ToJson)
-pub struct Endpoint {
-  name : String
-  server_id : String?
-  host : String
-  port : Int32
-  auth : String
-  path : String
-}
 
 // Type aliases
+pub using @mdns {type Endpoint}
 
 // Traits
